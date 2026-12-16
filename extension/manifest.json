@@ -1,0 +1,44 @@
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Mini IDM — تحميل الصفحة دي",
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "96": "icons/icon-96.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "js": [
+        "content.js"
+      ],
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "description": "زرار تحميل فوق الفيديوهات وروابط الملفات يبعت الرابط لبرنامج Mini IDM على جهازك، من غير نسخ — واعتراض تلقائي لتحميلات المتصفح.",
+  "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "manifest_version": 3,
+  "name": "Mini IDM — تحميل من المتصفح",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "downloads"
+  ],
+  "version": "1.6",
+  "icons": {
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  }
+}
