@@ -8,6 +8,14 @@
 // - تحميل بدأته إضافة تانية (IDM مثلاً) مش بنعترضه.
 (function () {
   const API = "http://127.0.0.1:8765";
+  // كود الربط: البرنامج بيطلبه مع كل طلب. بيتحفظ مرة واحدة في المتصفح.
+  async function apiToken() {
+    try {
+      const got = await chrome.storage.local.get("apiToken");
+      return got.apiToken || "";
+    } catch (e) { return ""; }
+  }
+
   const FILE_EXTS = [".mp4", ".mp3", ".mkv", ".webm", ".avi", ".mov",
                      ".zip", ".rar", ".7z", ".exe", ".msi", ".apk", ".pdf", ".iso",
                      ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
@@ -59,7 +67,15 @@
     // "بدء التحميل" بنفسك — زي اليوتيوب بالظبط (ملف مباشر أو فيديو).
     try {
       const res = await fetch(API + "/open?url=" + encodeURIComponent(url) +
-            "&ua=" + encodeURIComponent(navigator.userAgent));
+            "&ua=" + encodeURIComponent(navigator.userAgent),
+            { headers: { "X-MiniIDM-Token": await apiToken() } });
+      if (res.status === 401) {
+        try {
+          await chrome.action.setBadgeText({ text: "!" });
+          await chrome.action.setBadgeBackgroundColor({ color: "#c0392b" });
+        } catch (e) {}
+        return false;
+      }
       const data = await res.json();
       return !!data.ok;
     } catch (e) {

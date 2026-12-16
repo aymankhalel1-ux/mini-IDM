@@ -10,35 +10,26 @@
   "background": {
     "service_worker": "background.js"
   },
-  "content_scripts": [
-    {
-      "js": [
-        "content.js"
-      ],
-      "matches": [
-        "https://*/*",
-        "http://*/*"
-      ],
-      "run_at": "document_idle"
-    }
-  ],
-  "description": "زرار تحميل فوق الفيديوهات وروابط الملفات يبعت الرابط لبرنامج Mini IDM على جهازك، من غير نسخ — واعتراض تلقائي لتحميلات المتصفح.",
+  "description": "يبعت روابط التحميل لبرنامج Mini IDM على جهازك. الصلاحيات أقل ما يمكن: الوصول للبرنامج المحلي بس، والصفحة الحالية لما تدوس الزرار.",
   "host_permissions": [
-    "http://127.0.0.1:8765/*",
-    "https://*/*",
-    "http://*/*"
+    "http://127.0.0.1:8765/*"
   ],
   "manifest_version": 3,
   "name": "Mini IDM — تحميل من المتصفح",
   "permissions": [
     "activeTab",
-    "tabs",
+    "scripting",
+    "storage",
     "downloads"
   ],
-  "version": "1.6",
+  "version": "2.0",
   "icons": {
     "48": "icons/icon-48.png",
     "96": "icons/icon-96.png",
     "128": "icons/icon-128.png"
-  }
+  },
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ]
 }

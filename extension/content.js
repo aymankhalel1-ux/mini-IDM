@@ -5,6 +5,14 @@
 // زرار رابط الملف المباشر: بيتضاف للطابور على طول (الملف ملهوش جودة).
 (function () {
   const API = "http://127.0.0.1:8765";
+  // كود الربط: البرنامج بيطلبه مع كل طلب. بيتحفظ مرة واحدة في المتصفح.
+  async function apiToken() {
+    try {
+      const got = await chrome.storage.local.get("apiToken");
+      return got.apiToken || "";
+    } catch (e) { return ""; }
+  }
+
   const FILE_EXTS = [".mp4", ".mp3", ".mkv", ".webm", ".avi", ".mov",
                      ".zip", ".rar", ".7z", ".exe", ".msi", ".apk", ".pdf", ".iso"];
 
@@ -44,7 +52,9 @@
     try {
       const res = await fetch(API + "/add?url=" + encodeURIComponent(url) +
         "&referer=" + encodeURIComponent(document.referrer || location.href) +
-        "&ua=" + encodeURIComponent(navigator.userAgent));
+        "&ua=" + encodeURIComponent(navigator.userAgent),
+        { headers: { "X-MiniIDM-Token": await apiToken() } });
+      if (res.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
       const data = await res.json();
       if (data.ok) {
         // البرنامج بيبعت رسالة مناسبة: إضافة مباشرة للملفات
@@ -63,7 +73,9 @@
     try {
       const res = await fetch(API + "/open?url=" + encodeURIComponent(url) +
         "&referer=" + encodeURIComponent(document.referrer || location.href) +
-        "&ua=" + encodeURIComponent(navigator.userAgent));
+        "&ua=" + encodeURIComponent(navigator.userAgent),
+        { headers: { "X-MiniIDM-Token": await apiToken() } });
+      if (res.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
       const data = await res.json();
       showToast(data.message || "تم إرسال الرابط إلى البرنامج ✅", data.ok !== false);
     } catch (e) {

@@ -3,21 +3,37 @@
 <head>
 <meta charset="utf-8">
 <style>
-  body { width: 260px; margin: 0; padding: 14px; font-family: sans-serif; direction: rtl; }
+  body { width: 280px; margin: 0; padding: 14px; font-family: sans-serif; direction: rtl; }
   h1 { font-size: 16px; margin: 0 0 8px; }
-  #status { font-size: 13px; margin: 0 0 12px; }
+  #status { font-size: 13px; margin: 0 0 10px; }
   #dl { width: 100%; padding: 10px; font-size: 14px; cursor: pointer;
         background: #1a73e8; color: #fff; border: 0; border-radius: 6px; }
+  #inject { width: 100%; padding: 8px; font-size: 13px; cursor: pointer; margin-top: 8px;
+            background: #f1f3f4; color: #202124; border: 1px solid #dadce0; border-radius: 6px; }
   #result { font-size: 13px; min-height: 18px; margin: 10px 0 0; }
-  .note { font-size: 12px; color: #555; margin: 10px 0 0; line-height: 1.6; }
+  .note { font-size: 11px; color: #555; margin: 10px 0 0; line-height: 1.6; }
+  .pair { margin-top: 12px; padding-top: 10px; border-top: 1px solid #e0e0e0; }
+  .pair input { width: 100%; padding: 7px; box-sizing: border-box; margin-bottom: 6px;
+                border: 1px solid #dadce0; border-radius: 6px; text-align: center; letter-spacing: 2px; }
+  .pair button { width: 100%; padding: 8px; cursor: pointer; border: 0; border-radius: 6px;
+                 background: #188038; color: #fff; font-size: 13px; }
+  .pair label { font-size: 12px; color: #333; display: block; margin-bottom: 6px; }
 </style>
 </head>
 <body>
   <h1>Mini IDM</h1>
   <p id="status">جارٍ الفحص...</p>
   <button id="dl">⬇ تحميل الصفحة دي</button>
+  <button id="inject">أضف زرار التحميل في الصفحة دي</button>
   <p id="result"></p>
-  <p class="note">لو الفيديو محمي أو الموقع مش مدعوم، التحميل ممكن يفشل — جرّب يوتيوب أو رابط ملف مباشر.</p>
+
+  <div class="pair">
+    <label for="token">كود ربط البرنامج (من قائمة الملف في البرنامج)</label>
+    <input id="token" type="text" placeholder="مثال: 3F9A2C71" maxlength="16">
+    <button id="save">حفظ الكود</button>
+  </div>
+
+  <p class="note">الإضافة بتوصل لبرنامج Mini IDM على جهازك (127.0.0.1) بس، وبتقرا الصفحة الحالية لما تدوس الزرار. الكوكيز بتتقرا محليًا للتحميل ومش بتتبعت لأي مكان.</p>
   <script src="popup.js"></script>
 </body>
 </html>
