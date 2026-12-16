@@ -320,7 +320,7 @@ class _Paused(Exception):
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.9")
+        self.root.title("مدير التحميلات - Mini IDM 3.10")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -352,6 +352,12 @@ class DownloadManagerApp:
         # مستمع محلي لإضافة المتصفح: بيستقبل روابط من الإضافة على نفس الجهاز بس
         self._extension_listener_on = False
         self._server = None
+        # كود ربط الإضافة: عشوائي لكل تشغيل، والإضافة لازم تبعته مع كل طلب
+        try:
+            import secrets
+            self.api_token = secrets.token_hex(4).upper()
+        except Exception:
+            self.api_token = "MINIIDM1"
         threading.Thread(target=self._start_extension_listener, daemon=True).start()
 
         self._build_ui()
@@ -375,6 +381,7 @@ class DownloadManagerApp:
         menubar = tk.Menu(self.root)
         filemenu = tk.Menu(menubar, tearoff=0)
         filemenu.add_command(label="تنزيل ffmpeg (للدمج)", command=lambda: self._install_ffmpeg_async(True))
+        filemenu.add_command(label="كود ربط الإضافة", command=self.show_api_token)
         filemenu.add_command(label="فتح مجلد إضافة المتصفح (كروم/إيدج)", command=self.open_extension_folder)
         filemenu.add_command(label="تصغير (يفضل شغال في الخلفية)", command=self.root.iconify)
         speedmenu = tk.Menu(filemenu, tearoff=0)
@@ -629,6 +636,17 @@ class DownloadManagerApp:
         except Exception:
             pass
 
+    def show_api_token(self):
+        """يعرض كود الربط اللي الإضافة بتطلبه أول مرة."""
+        try:
+            messagebox.showinfo(
+                "Mini IDM",
+                "كود ربط الإضافة:\n\n%s\n\nاكتبه مرة واحدة في إضافة المتصفح. "
+                "الكود بيتغير كل مرة البرنامج يفتح، فلو الإضافة وقفت اطلبه من هنا تاني."
+                % self.api_token)
+        except Exception:
+            pass
+
     def open_extension_folder(self):
         """يفتح مجلد إضافة المتصفح المرفقة مع البرنامج."""
         ext_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extension")
@@ -758,6 +776,21 @@ class DownloadManagerApp:
         except Exception:
             return True
 
+    def _api_auth_ok(self, handler):
+        """كل طلب من الإضافة لازم يجيب كود الربط، والـ Origin يكون إضافة متصفح
+        (أو غايب لو الطلب جاي من أداة محلية). أي حاجة تانية تترفض."""
+        try:
+            origin = (handler.headers.get("Origin") or "").strip()
+            if origin and not (origin.startswith("chrome-extension://")
+                               or origin.startswith("moz-extension://")):
+                return False
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+            token = (handler.headers.get("X-MiniIDM-Token")
+                     or (q.get("token") or [""])[0] or "").strip()
+            return bool(token) and token.upper() == str(self.api_token).upper()
+        except Exception:
+            return False
+
     def _start_extension_listener(self):
         """سيرفر محلي صغير: الإضافة بتبعت رابط فيديو/ملف فيتضاف للطابور.
         مربوط على 127.0.0.1 بس، فمحدش من برّه الجهاز يقدر يوصله.
@@ -785,6 +818,16 @@ class DownloadManagerApp:
                 if parsed.path == "/ping":
                     self._send_json({"ok": True, "app": "Mini IDM",
                                      "user": app._instance_user})
+                    return
+                if parsed.path == "/check":
+                    if not app._api_auth_ok(self):
+                        self._send_json({"ok": False, "need_token": True}, 401)
+                        return
+                    self._send_json({"ok": True, "app": "Mini IDM"})
+                    return
+                if parsed.path in ("/add", "/open") and not app._api_auth_ok(self):
+                    self._send_json({"ok": False, "need_token": True,
+                                     "message": "unauthorized"}, 401)
                     return
                 if parsed.path == "/add":
                     q = urllib.parse.parse_qs(parsed.query)
