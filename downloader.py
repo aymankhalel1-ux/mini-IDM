@@ -317,10 +317,112 @@ class _Paused(Exception):
     عشان الاستئناف يكمّل من مكان ما وقف."""
 
 
+class _Aborted(Exception):
+    """اتصال من الاتصالات وقع، فبنوقف الباقي — الخطأ الأصلي هو اللي بيتقال للمستخدم."""
+
+
+class _ConnRefused(Exception):
+    """السيرفر رفض اتصال زيادة (429/503) — الاتصال ده بيسيب شغله وبيخرج،
+    والباقي بيكمّل. مش خطأ يستاهل نفشّل التحميل كله."""
+
+
+# ================= عدد الاتصالات المتكيّف (3.11) =================
+# بنبدأ من عدد الأجزاء اللي اختاره المستخدم، وبعدين بنقيس السرعة الكلية كل نافذة
+# قصيرة ونزوّد اتصال واحد كل مرة طالما السرعة بتزيد فعلًا. أول ما الزيادة تبطّل
+# تفرق بنثبّت على أفضل عدد شفناه ونرجّع الاتصالات الزيادة.
+ADAPTIVE_MAX_CONNECTIONS = 16          # سقف الاتصالات اللي التكييف ممكن يوصلها
+ADAPTIVE_MIN_SIZE = 8 * 1024 * 1024    # أقل حجم يستاهل القياس (الأصغر بيخلص قبل ما نقيس)
+ADAPTIVE_WARMUP_SECONDS = 1.5          # بنستنى السرعة تستقر قبل أول قرار
+ADAPTIVE_WINDOW_SECONDS = 1.5          # طول نافذة القياس
+ADAPTIVE_GAIN_RATIO = 0.15             # لازم تحسّن ١٥٪ على الأقل عشان نعتبر الزيادة مفيدة
+ADAPTIVE_STALL_WINDOWS = 2             # نافذتين من غير تحسّن = الزيادة مش بتفيد
+
+
+def _adaptive_new_state(start, cap=ADAPTIVE_MAX_CONNECTIONS):
+    """حالة قرار عدد الاتصالات لتحميل واحد — بتتبني مرة واحدة في أول التحميل."""
+    try:
+        cap = max(1, int(cap or ADAPTIVE_MAX_CONNECTIONS))
+        start = min(max(1, int(start or 1)), cap)
+    except (TypeError, ValueError):
+        start, cap = 1, ADAPTIVE_MAX_CONNECTIONS
+    return {
+        "start": start,
+        "conns": start,          # العدد الحالي
+        "cap": cap,
+        "best_conns": start,     # العدد اللي جاب أحسن سرعة بفرق يستاهل
+        "best_speed": 0.0,       # السرعة عند best_conns
+        "max_speed": 0.0,        # أعلى سرعة شفناها خالص
+        "last_speed": 0.0,       # سرعة آخر نافذة
+        "last_conns": start,     # عدد الاتصالات في آخر نافذة
+        "stall": 0,              # نوافذ ورا بعض من غير تحسّن
+        "probes": 0,             # مرات الزيادة اللي جرّبناها
+        "settled": False,
+        "stop_reason": "",       # "cap" أو "no-gain"
+        "pushback": False,       # السيرفر رفض اتصالات زيادة (429/503)
+    }
+
+
+def _adaptive_conns_step(state, conns, speed):
+    """قرار عدد الاتصالات بعد نافذة قياس.
+
+    بيرجّع (action, new_conns)، و action واحدة من:
+      "hold"   — استنى نافذة تانية من غير تغيير
+      "grow"   — زوّد اتصال واحد
+      "settle" — ثبّت على العدد اللي في new_conns (أفضل عدد شفناه)
+    """
+    try:
+        conns = max(1, int(conns))
+        speed = max(0.0, float(speed or 0))
+    except (TypeError, ValueError):
+        return "hold", 1
+    state["conns"] = conns
+    if state.get("settled"):
+        return "settled", state["best_conns"]
+    if speed > (state.get("max_speed") or 0.0):
+        state["max_speed"] = speed
+    best = state.get("best_speed") or 0.0
+    # بنغيّر العدد الأمثل بس لو الفرق يستاهل — فرق بسيط مش دليل على حاجة
+    if best <= 0 or speed >= best * (1 + ADAPTIVE_GAIN_RATIO):
+        state["best_speed"] = speed
+        state["best_conns"] = conns
+    last_speed = state.get("last_speed") or 0.0
+    last_conns = state.get("last_conns") or conns
+    state["last_speed"] = speed
+    state["last_conns"] = conns
+    if speed <= 0 or last_speed <= 0:
+        # أول نافذة (أو نافذة من غير بيانات) = خط الأساس بس، مفيش قرار
+        return "hold", conns
+    gain = speed / last_speed - 1.0
+    if gain >= ADAPTIVE_GAIN_RATIO:
+        state["stall"] = 0
+        if conns >= state["cap"]:
+            # السرعة لسه بتزيد بس وصلنا السقف بتاعنا
+            state["stop_reason"] = "cap"
+            state["settled"] = True
+            return "settle", conns
+        state["probes"] = state.get("probes", 0) + 1
+        return "grow", conns + 1
+    # مفيش تحسّن واضح
+    if conns > last_conns:
+        # أول نافذة بعد ما زوّدنا — بنأكد بنافذة تانية قبل ما نحكم
+        state["stall"] = 1
+        return "hold", conns
+    state["stall"] = state.get("stall", 0) + 1
+    if state["stall"] >= ADAPTIVE_STALL_WINDOWS:
+        state["stop_reason"] = "no-gain"
+        state["settled"] = True
+        return "settle", state["best_conns"]
+    if not state.get("probes"):
+        # لسه ما جرّبناش نزوّد ولا مرة — بنجرّب مرة قبل ما نحكم
+        state["probes"] = 1
+        return "grow", conns + 1
+    return "hold", conns
+
+
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.10")
+        self.root.title("مدير التحميلات - Mini IDM 3.11")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -2042,6 +2144,10 @@ class DownloadManagerApp:
         else:
             pct = 0.0
             txt = f"{prefix}{done / 1048576.0:.1f} ميجا — {speed / 1048576.0:.2f} ميجا/ث"
+        # ملحوظة عدد الاتصالات المتكيّف (لو موجودة) بتفضل معروضة مع التقدم
+        note = job.get("_conn_note")
+        if note:
+            txt += " — " + note
         self._set_job_progress(job, txt, pct)
 
     def _throttle(self, window, nbytes, limit):
@@ -2151,6 +2257,7 @@ class DownloadManagerApp:
         if num_threads is None:
             num_threads = self._parts_count()
         url = job["url"]
+        job["_conn_note"] = ""
         hdrs = dict(job.get("headers") or {})
         head = self._head_or_probe(url, hdrs)
         total = int(head.headers.get("content-length") or 0)
@@ -2231,10 +2338,49 @@ class DownloadManagerApp:
             resp.close()
         self._finish_part_file(job, filepath, part_path, part_path + ".json", total)
 
+    def _adaptive_state(self, total, nparts):
+        """حالة تكييف عدد الاتصالات — None يعني التكييف مش هيفيد في التحميل ده.
+
+        بنوقّفه في تلات حالات:
+        - في حد سرعة مضبوط: إحنا اللي بنحدد السرعة مش السيرفر، فالقياس مالوش معنى.
+        - الملف صغير: بيخلص قبل ما نقيس أصلًا.
+        - المستخدم اختار ١٦ أو أكتر بنفسه: مفيش مكان نزوّد فيه، فبنسيبه على اختياره.
+        """
+        if self._speed_limit:
+            return None
+        if total < ADAPTIVE_MIN_SIZE:
+            return None
+        try:
+            start = max(1, min(int(nparts or 1), ADAPTIVE_MAX_CONNECTIONS))
+        except (TypeError, ValueError):
+            start = 8
+        if start >= ADAPTIVE_MAX_CONNECTIONS:
+            return None
+        return _adaptive_new_state(start, ADAPTIVE_MAX_CONNECTIONS)
+
+    @staticmethod
+    def _adaptive_note(state, conns=None):
+        """نص بيقول للمستخدم إن الحد من ناحية الموقع/الشبكة مش من البرنامج.
+        بيرجع فاضي لو وقفنا عشان سقفنا إحنا، أو لو التحميل مخلصش قبل ما نحكم."""
+        if not state:
+            return ""
+        if state.get("pushback"):
+            n = conns or state.get("conns") or state.get("best_conns")
+            return f"الموقع رفض اتصالات زيادة — سايبينه على {n} اتصال"
+        if state.get("stop_reason") != "no-gain":
+            return ""
+        mb = (state.get("max_speed") or state.get("best_speed") or 0.0) / 1048576.0
+        return (f"الموقع مش بيدي أكتر من {mb:.2f} ميجا/ث — زيادة الاتصالات مش هتفيد"
+                f" (ثبّتنا على {state.get('best_conns')} اتصال)")
+
     def _download_multi_part(self, job, filepath, part_path, state_path, hdrs,
                              total, nparts):
         """تقسيم ذكي زي IDM: أي اتصال يخلص، ياخد أكبر جزء متبقي ويتقسم نصين،
-        فمفيش جزء بطيء بيعطّل التحميل كله. الحالة بتتحفظ فالتوقيف والاستكمال شغالين."""
+        فمفيش جزء بطيء بيعطّل التحميل كله. الحالة بتتحفظ فالتوقيف والاستكمال شغالين.
+
+        من 3.11 عدد الاتصالات نفسه بيتكيّف: بنقيس السرعة الكلية كل نافذة قصيرة،
+        ونزوّد اتصال واحد طالما السرعة بتزيد فعلًا (لحد سقف ١٦)، وأول ما الزيادة
+        تبطّل تفرق بنثبّت على أفضل عدد ونرجّع الباقي."""
         st = self._load_part_state(state_path, job["url"], total)
         resumed = bool(st)
         if resumed:
@@ -2253,17 +2399,26 @@ class DownloadManagerApp:
             self._save_part_state(state_path, job["url"], total, segs)
 
         # أصغر جزء يستاهل التقسيم، وأقصى عدد أجزاء في نفس الوقت
+        # (سايبين مكان للسقف بتاع الاتصالات عشان التكييف يلاقي شغل يوزّعه)
         min_chunk = max(256 * 1024, total // (nparts * 8))
-        max_segs = max(nparts * 4, nparts + 4)
+        max_segs = max(nparts * 4, nparts + 4, ADAPTIVE_MAX_CONNECTIONS + 4)
 
         already = sum(max(0, s["done"] - s["start"]) for s in segs)
         job["_speed"] = {"t0": time.time(), "b0": already, "ui": 0.0}
+        job["_conn_note"] = ""
         if resumed and already:
             job["status_text"] = f"استكمال من {already / 1048576.0:.1f} ميجا"
 
         lock = threading.Lock()
-        per_part = (self._speed_limit / float(nparts)) if self._speed_limit else 0
-        counter = {"n": 0}
+        counter = {"n": 0, "bytes": 0}
+        # conns["limit"] = عدد الاتصالات المسموح بيها دلوقتي، alive = الشغالين فعلًا
+        conns = {"limit": max(1, int(nparts)), "alive": 0}
+        adapt = self._adaptive_state(total, nparts)
+        if adapt:
+            conns["limit"] = adapt["start"]
+        abort = {"exc": None}
+        done_event = threading.Event()
+        threads = []
 
         def next_segment():
             """أكبر جزء متبقي مش شغال عليه حد. التقسيم بيحصل على الأجزاء
@@ -2288,88 +2443,186 @@ class DownloadManagerApp:
 
         def worker():
             sess = requests.Session()
-            while True:
-                with lock:
-                    seg = next_segment()
-                    if seg is None:
-                        return
-                    pos = seg["done"]
-                    end_byte = seg["end"]
-                attempt = 0
+            try:
                 while True:
-                    try:
-                        resp = sess.get(
-                            job["url"],
-                            headers=dict(hdrs, **{"Range": f"bytes={pos}-{end_byte}"}),
-                            stream=True, timeout=20)
-                        if resp.status_code != 206:
-                            resp.close()
-                            raise RuntimeError("no-range")
-                        resp.raise_for_status()
-                        window = {"bytes": 0, "t": time.time()}
+                    with lock:
+                        if abort["exc"] is not None:
+                            return
+                        if conns["alive"] > conns["limit"]:
+                            # اتصال زيادة بعد ما الزيادة بطلت تفيد — بنرجّعه
+                            return
+                        seg = next_segment()
+                        if seg is None:
+                            return
+                        pos = seg["done"]
+                        end_byte = seg["end"]
+                        limit_now = conns["limit"]
+                    # حد السرعة بيتوزّع على الاتصالات الشغالة فعلًا
+                    per_part = (self._speed_limit / float(max(1, limit_now))
+                                if self._speed_limit else 0)
+                    attempt = 0
+                    while True:
                         try:
-                            with open(part_path, "r+b") as f:
-                                f.seek(pos)
-                                for data in resp.iter_content(chunk_size=131072):
-                                    if job["pause_event"].is_set():
-                                        raise _Paused()
-                                    if not data:
-                                        continue
-                                    f.write(data)
-                                    pos = min(pos + len(data), end_byte + 1)
+                            resp = sess.get(
+                                job["url"],
+                                headers=dict(hdrs, **{"Range": f"bytes={pos}-{end_byte}"}),
+                                stream=True, timeout=20)
+                            if resp.status_code != 206:
+                                code = resp.status_code
+                                resp.close()
+                                if code == 200:
+                                    # السيرفر رجّع الملف كله: مش بيدعم Range
+                                    raise RuntimeError("no-range")
+                                if code in (403, 429, 503) and adapt is not None:
+                                    # بيرفض اتصالات زيادة: بنوقف الزيادة عند عدد أقل،
+                                    # والاتصال الزيادة بيسيب الجزء لغيره ويخرج
                                     with lock:
-                                        seg["done"] = pos
-                                        counter["n"] += 1
-                                        done_now = sum(
-                                            max(0, min(x["done"], x["end"] + 1) - x["start"])
-                                            for x in segs)
-                                        if counter["n"] % 8 == 0:
-                                            self._save_part_state(
-                                                state_path, job["url"], total, segs)
-                                    self._report_progress(
-                                        job, done_now, total,
-                                        f"تحميل متعدد ({nparts} اتصال): ")
-                                    self._throttle(window, len(data), per_part)
-                        finally:
-                            resp.close()
-                        with lock:
-                            seg["active"] = False
-                        break
-                    except _Paused:
-                        with lock:
-                            seg["active"] = False
-                        raise
-                    except RuntimeError as e:
-                        if str(e) == "no-range":
-                            raise
-                        attempt += 1
-                        if attempt >= 4:
+                                        alive_now = conns["alive"]
+                                        adapt["cap"] = max(1, min(adapt["cap"],
+                                                                  alive_now - 1))
+                                        conns["limit"] = max(1, min(conns["limit"],
+                                                                    adapt["cap"]))
+                                        adapt["pushback"] = True
+                                    if alive_now > 1:
+                                        raise _ConnRefused()
+                                raise RuntimeError(f"http {code}")
+                            resp.raise_for_status()
+                            window = {"bytes": 0, "t": time.time()}
+                            try:
+                                with open(part_path, "r+b") as f:
+                                    f.seek(pos)
+                                    for data in resp.iter_content(chunk_size=131072):
+                                        if job["pause_event"].is_set():
+                                            raise _Paused()
+                                        if abort["exc"] is not None:
+                                            raise _Aborted()
+                                        if not data:
+                                            continue
+                                        f.write(data)
+                                        pos = min(pos + len(data), end_byte + 1)
+                                        with lock:
+                                            seg["done"] = pos
+                                            counter["n"] += 1
+                                            counter["bytes"] += len(data)
+                                            done_now = sum(
+                                                max(0, min(x["done"], x["end"] + 1) - x["start"])
+                                                for x in segs)
+                                            if counter["n"] % 8 == 0:
+                                                self._save_part_state(
+                                                    state_path, job["url"], total, segs)
+                                        self._report_progress(
+                                            job, done_now, total,
+                                            f"تحميل متعدد ({conns['limit']} اتصال): ")
+                                        self._throttle(window, len(data), per_part)
+                            finally:
+                                resp.close()
+                            with lock:
+                                seg["active"] = False
+                            break
+                        except (_Paused, _Aborted):
                             with lock:
                                 seg["active"] = False
                             raise
-                        time.sleep(min(2 ** attempt, 8))
+                        except _ConnRefused:
+                            with lock:
+                                seg["active"] = False
+                            return
+                        except RuntimeError as e:
+                            if str(e) == "no-range":
+                                with lock:
+                                    seg["active"] = False
+                                raise
+                            attempt += 1
+                            if attempt >= 4:
+                                with lock:
+                                    seg["active"] = False
+                                raise
+                            time.sleep(min(2 ** attempt, 8))
+            except BaseException as e:   # noqa: BLE001 — بنرفع الخطأ الأول زي ما هو
+                with lock:
+                    if abort["exc"] is None:
+                        abort["exc"] = e
+            finally:
+                with lock:
+                    conns["alive"] -= 1
+                    if conns["alive"] <= 0:
+                        done_event.set()
+
+        def spawn_worker():
+            with lock:
+                if conns["alive"] >= conns["limit"]:
+                    return False
+                conns["alive"] += 1
+            th = threading.Thread(target=worker, daemon=True)
+            threads.append(th)
+            th.start()
+            return True
+
+        def measure_window(seconds):
+            """السرعة الكلية (بايت/ث) في نافذة قياس — بتقف بدري لو التحميل خلص."""
+            with lock:
+                before = counter["bytes"]
+            t0 = time.time()
+            done_event.wait(seconds)
+            with lock:
+                got = counter["bytes"] - before
+            return got / max(time.time() - t0, 0.001)
+
+        def adapt_loop():
+            """نقيس ونعدّل عدد الاتصالات. أول نافذة خط أساس بس، وبعدها قرار كل نافذة."""
+            done_event.wait(ADAPTIVE_WARMUP_SECONDS)
+            _adaptive_conns_step(adapt, conns["limit"], measure_window(ADAPTIVE_WINDOW_SECONDS))
+            while not done_event.is_set():
+                speed = measure_window(ADAPTIVE_WINDOW_SECONDS)
+                if done_event.is_set():
+                    break
+                action, want = _adaptive_conns_step(adapt, conns["limit"], speed)
+                job["_conn_note"] = self._adaptive_note(adapt, conns["limit"])
+                if action == "grow":
+                    with lock:
+                        conns["limit"] = max(1, min(int(want), adapt["cap"]))
+                    spawn_worker()
+                elif action == "settle":
+                    with lock:
+                        conns["limit"] = max(1, min(int(want), adapt["cap"]))
+                    # الاتصالات الزيادة بتخرج لوحدها أول ما تخلص الجزء اللي في إيدها
+                    break
 
         try:
-            with ThreadPoolExecutor(max_workers=nparts) as ex:
-                futures = [ex.submit(worker) for _ in range(nparts)]
-                for fut in futures:
-                    fut.result()
-        except RuntimeError as e:
-            if str(e) == "no-range":
-                self._set_job_progress(
-                    job, "السيرفر لا يدعم التحميل المتعدد — تحويل للتحميل العادي", 0)
+            for _ in range(conns["limit"]):
+                spawn_worker()
+            if adapt:
                 try:
-                    if os.path.exists(part_path):
-                        os.remove(part_path)
-                    if os.path.exists(state_path):
-                        os.remove(state_path)
-                except OSError:
-                    pass
-                self._download_single_part(job, filepath, part_path, hdrs, total)
-                return
-            raise
+                    adapt_loop()
+                except Exception as e:   # القياس عمره ما يفشّل التحميل نفسه
+                    self._log_error("adaptive connections failed: " + str(e))
+            # بنستنى الاتصالات كلها تقفل قبل أي استكمال أو رجوع لتحميل عادي،
+            # عشان مفيش اتنين يكتبوا في نفس الملف
+            done_event.wait()
+            for th in threads:
+                th.join(timeout=30)
+            if any(th.is_alive() for th in threads):
+                # عمرها ما المفروض تحصل: اتصال لسه بيكتب في الملف. بنفشّل
+                # المحاولة بدل ما نسلّم ملف ممكن يكون ناقص أو متلخبط.
+                raise RuntimeError("اتصالات التحميل ما قفلتش في الوقت المناسب")
         finally:
             self._save_part_state(state_path, job["url"], total, segs)
+
+        exc = abort.get("exc")
+        if isinstance(exc, RuntimeError) and str(exc) == "no-range":
+            self._set_job_progress(
+                job, "السيرفر لا يدعم التحميل المتعدد — تحويل للتحميل العادي", 0)
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+                if os.path.exists(state_path):
+                    os.remove(state_path)
+            except OSError:
+                pass
+            self._download_single_part(job, filepath, part_path, hdrs, total)
+            return
+        if exc is not None:
+            raise exc
 
         self._finish_part_file(job, filepath, part_path, state_path, total)
 

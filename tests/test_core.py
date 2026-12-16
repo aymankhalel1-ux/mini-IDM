@@ -134,5 +134,123 @@ class TestApiAuth(unittest.TestCase):
                                                   "Origin": "chrome-extension://abc"}))
 
 
+class TestAdaptiveConnections(unittest.TestCase):
+    """قرار عدد الاتصالات المتكيّف (3.11): نزوّد طالما السرعة بتزيد، ونثبّت
+    على أفضل عدد أول ما الزيادة تبطّل تفرق."""
+
+    def new_state(self, start):
+        return app._adaptive_new_state(start)
+
+    def step(self, state, conns, speed):
+        return app._adaptive_conns_step(state, conns, speed)
+
+    def test_grows_one_connection_at_a_time(self):
+        st = self.new_state(4)
+        self.assertEqual(self.step(st, 4, 2e6), ("hold", 4))      # خط الأساس
+        self.assertEqual(self.step(st, 4, 4e6), ("grow", 5))      # +100% يستاهل
+        self.assertEqual(self.step(st, 5, 6e6), ("grow", 6))      # +50% يستاهل
+        self.assertEqual(st["probes"], 2)
+
+    def test_settles_on_best_count_when_growth_stops_helping(self):
+        st = self.new_state(8)
+        self.assertEqual(self.step(st, 8, 3e6), ("hold", 8))       # خط الأساس
+        self.assertEqual(self.step(st, 8, 3e6), ("grow", 9))       # بنجرّب زيادة مرة
+        self.assertEqual(self.step(st, 9, 3.05e6), ("hold", 9))    # مجابتش فرق — تأكيد
+        self.assertEqual(self.step(st, 9, 3e6), ("settle", 8))     # نرجّع لأفضل عدد
+        self.assertEqual(st["stop_reason"], "no-gain")
+        self.assertTrue(st["settled"])
+        # بعد ما اتقرر، مفيش قرارات تانية
+        self.assertEqual(self.step(st, 8, 9e6), ("settled", 8))
+
+    def test_stops_at_hard_cap(self):
+        st = self.new_state(15)
+        self.assertEqual(self.step(st, 15, 1e6), ("hold", 15))
+        self.assertEqual(self.step(st, 15, 5e6), ("grow", 16))
+        self.assertEqual(self.step(st, 16, 9e6), ("settle", 16))
+        self.assertEqual(st["stop_reason"], "cap")
+        self.assertEqual(st["best_conns"], 16)
+
+    def test_small_gain_does_not_count_as_improvement(self):
+        st = self.new_state(8)
+        self.step(st, 8, 4e6)
+        # +5% مش فرق يستاهل، بس بنجرّب الزيادة الأولى برضه
+        self.assertEqual(self.step(st, 8, 4.2e6), ("grow", 9))
+        self.assertEqual(st["best_conns"], 8)
+
+    def test_slow_start_does_not_grow_forever(self):
+        """سرعة ثابتة من الأول: بنجرّب زيادة واحدة بس وبعدها بنثبّت."""
+        st = self.new_state(4)
+        self.step(st, 4, 1e6)
+        self.assertEqual(self.step(st, 4, 1e6), ("grow", 5))
+        self.assertEqual(self.step(st, 5, 1e6), ("hold", 5))
+        action, n = self.step(st, 5, 1e6)
+        self.assertEqual((action, n), ("settle", 4))
+        self.assertEqual(st["probes"], 1)
+
+    def test_no_speed_no_decision(self):
+        st = self.new_state(8)
+        self.assertEqual(self.step(st, 8, 0), ("hold", 8))
+        self.assertEqual(self.step(st, 8, 0), ("hold", 8))
+        self.assertFalse(st["settled"])
+
+    def test_never_grows_past_cap(self):
+        st = app._adaptive_new_state(14, 15)
+        self.assertEqual(self.step(st, 14, 1e6), ("hold", 14))
+        self.assertEqual(self.step(st, 14, 2e6), ("grow", 15))
+        self.assertEqual(self.step(st, 15, 3e6), ("settle", 15))
+        self.assertLessEqual(st["best_conns"], st["cap"])
+
+
+class TestAdaptiveNote(unittest.TestCase):
+    """الرسالة اللي بتقول للمستخدم إن الحد من ناحية الموقع مش من البرنامج."""
+
+    def note(self, state):
+        fake = type("F", (), {
+            "_adaptive_note": staticmethod(app.DownloadManagerApp._adaptive_note)})()
+        return fake._adaptive_note(state)
+
+    def test_says_site_is_the_limit(self):
+        st = app._adaptive_new_state(8)
+        st.update({"best_conns": 8, "max_speed": 3.2 * 1048576,
+                   "stop_reason": "no-gain", "settled": True})
+        txt = self.note(st)
+        self.assertIn("3.20 ميجا/ث", txt)
+        self.assertIn("8 اتصال", txt)
+        self.assertIn("مش هتفيد", txt)
+
+    def test_silent_when_we_stopped_at_our_own_cap(self):
+        st = app._adaptive_new_state(16)
+        st.update({"stop_reason": "cap", "settled": True, "max_speed": 9e6})
+        self.assertEqual(self.note(st), "")
+
+    def test_silent_before_any_decision(self):
+        self.assertEqual(self.note(app._adaptive_new_state(8)), "")
+        self.assertEqual(self.note(None), "")
+
+
+class TestAdaptiveGating(unittest.TestCase):
+    """التكييف بيتوقف لما القياس مالوش معنى: حد سرعة، ملف صغير، أو اختيار ١٦+."""
+
+    def state(self, speed_limit, total, nparts):
+        fake = type("F", (), {"_speed_limit": speed_limit,
+                              "_adaptive_state": app.DownloadManagerApp._adaptive_state})()
+        return fake._adaptive_state(total, nparts)
+
+    def test_default_user_choice_starts_adaptive(self):
+        st = self.state(0, 100 * 1024 * 1024, 8)
+        self.assertIsNotNone(st)
+        self.assertEqual((st["start"], st["cap"]), (8, 16))
+
+    def test_speed_limit_disables_adaptation(self):
+        self.assertIsNone(self.state(2 * 1048576, 100 * 1024 * 1024, 8))
+
+    def test_small_file_disables_adaptation(self):
+        self.assertIsNone(self.state(0, 2 * 1024 * 1024, 8))
+
+    def test_user_choice_at_cap_disables_adaptation(self):
+        self.assertIsNone(self.state(0, 100 * 1024 * 1024, 16))
+        self.assertIsNone(self.state(0, 100 * 1024 * 1024, 32))
+
+
 if __name__ == "__main__":
     unittest.main()
