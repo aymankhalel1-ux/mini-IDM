@@ -10,9 +10,24 @@
   "background": {
     "service_worker": "background.js"
   },
-  "description": "يبعت روابط التحميل لبرنامج Mini IDM على جهازك. الصلاحيات أقل ما يمكن: الوصول للبرنامج المحلي بس، والصفحة الحالية لما تدوس الزرار، وصلاحية يوتيوب اختيارية لما تشغّلها بنفسك.",
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "description": "يبعت روابط التحميل لبرنامج Mini IDM على جهازك. الزرار بيظهر تلقائي على أي فيديو أو لينك تحميل في أي موقع، والاتصال بالبرنامج محمي بكود ربط.",
   "host_permissions": [
-    "http://127.0.0.1:8765/*"
+    "http://127.0.0.1:8765/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "manifest_version": 3,
   "name": "Mini IDM — تحميل من المتصفح",
@@ -22,15 +37,10 @@
     "storage",
     "downloads"
   ],
-  "version": "2.1",
+  "version": "2.2",
   "icons": {
     "48": "icons/icon-48.png",
     "96": "icons/icon-96.png",
     "128": "icons/icon-128.png"
-  },
-  "optional_host_permissions": [
-    "https://*.youtube.com/*",
-    "https://*/*",
-    "http://*/*"
-  ]
+  }
 }
