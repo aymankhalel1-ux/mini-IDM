@@ -8,14 +8,6 @@
 // - تحميل بدأته إضافة تانية (IDM مثلاً) مش بنعترضه.
 (function () {
   const API = "http://127.0.0.1:8765";
-  // كود الربط: البرنامج بيطلبه مع كل طلب. بيتحفظ مرة واحدة في المتصفح.
-  async function apiToken() {
-    try {
-      const got = await chrome.storage.local.get("apiToken");
-      return got.apiToken || "";
-    } catch (e) { return ""; }
-  }
-
   const FILE_EXTS = [".mp4", ".mp3", ".mkv", ".webm", ".avi", ".mov",
                      ".zip", ".rar", ".7z", ".exe", ".msi", ".apk", ".pdf", ".iso",
                      ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
@@ -67,15 +59,7 @@
     // "بدء التحميل" بنفسك — زي اليوتيوب بالظبط (ملف مباشر أو فيديو).
     try {
       const res = await fetch(API + "/open?url=" + encodeURIComponent(url) +
-            "&ua=" + encodeURIComponent(navigator.userAgent),
-            { headers: { "X-MiniIDM-Token": await apiToken() } });
-      if (res.status === 401) {
-        try {
-          await chrome.action.setBadgeText({ text: "!" });
-          await chrome.action.setBadgeBackgroundColor({ color: "#c0392b" });
-        } catch (e) {}
-        return false;
-      }
+            "&ua=" + encodeURIComponent(navigator.userAgent));
       const data = await res.json();
       return !!data.ok;
     } catch (e) {
@@ -84,15 +68,13 @@
   }
 
   // طلبات الـ content script بتيجي هنا: بنبعتها للبرنامج من أصل الإضافة
-  // نفسه (مش من الصفحة) عشان مفيش preflight ولا CORS، وكود الربط يفضل شغال.
+  // نفسه (مش من الصفحة) — البرنامج بيقبل طلبات الإضافة بس ويرفض طلبات الصفحات.
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.type !== "miniidm-call" || typeof msg.path !== "string") return;
     if (msg.path[0] !== "/") { sendResponse({ status: 0, ok: false, message: "" }); return; }
     (async () => {
       try {
-        const res = await fetch(API + msg.path, {
-          headers: { "X-MiniIDM-Token": await apiToken() }
-        });
+        const res = await fetch(API + msg.path);
         let data = {};
         try { data = await res.json(); } catch (e) {}
         sendResponse({ status: res.status, ok: !!data.ok, message: data.message || "" });

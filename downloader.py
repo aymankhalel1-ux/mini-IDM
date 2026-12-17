@@ -422,7 +422,7 @@ def _adaptive_conns_step(state, conns, speed):
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.11.4")
+        self.root.title("مدير التحميلات - Mini IDM 3.11.5")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -454,14 +454,6 @@ class DownloadManagerApp:
         # مستمع محلي لإضافة المتصفح: بيستقبل روابط من الإضافة على نفس الجهاز بس
         self._extension_listener_on = False
         self._server = None
-        # كود ربط الإضافة: بيتولد مرة واحدة بس ويفضل ثابت على الجهاز، فالمستخدم
-        # بيكتبه في الإضافة مرة واحدة وخلاص. لو الملف اتمسح بيتولد كود جديد.
-        try:
-            import secrets
-            self.api_token = self._load_api_token() or secrets.token_hex(4).upper()
-            self._save_api_token(self.api_token)
-        except Exception:
-            self.api_token = "MINIIDM1"
         threading.Thread(target=self._start_extension_listener, daemon=True).start()
 
         self._build_ui()
@@ -485,7 +477,6 @@ class DownloadManagerApp:
         menubar = tk.Menu(self.root)
         filemenu = tk.Menu(menubar, tearoff=0)
         filemenu.add_command(label="تنزيل ffmpeg (للدمج)", command=lambda: self._install_ffmpeg_async(True))
-        filemenu.add_command(label="كود ربط الإضافة", command=self.show_api_token)
         filemenu.add_command(label="فتح مجلد إضافة المتصفح (كروم/إيدج)", command=self.open_extension_folder)
         filemenu.add_command(label="تصغير (يفضل شغال في الخلفية)", command=self.root.iconify)
         speedmenu = tk.Menu(filemenu, tearoff=0)
@@ -740,17 +731,6 @@ class DownloadManagerApp:
         except Exception:
             pass
 
-    def show_api_token(self):
-        """يعرض كود الربط اللي الإضافة بتطلبه أول مرة."""
-        try:
-            messagebox.showinfo(
-                "Mini IDM",
-                "كود ربط الإضافة:\n\n%s\n\nاكتبه مرة واحدة في إضافة المتصفح، "
-                "وهيفضل شغال معاك بعد كده حتى لو قفلت البرنامج وفتحته."
-                % self.api_token)
-        except Exception:
-            pass
-
     def open_extension_folder(self):
         """يفتح مجلد إضافة المتصفح المرفقة مع البرنامج."""
         ext_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extension")
@@ -881,17 +861,13 @@ class DownloadManagerApp:
             return True
 
     def _api_auth_ok(self, handler):
-        """كل طلب من الإضافة لازم يجيب كود الربط، والـ Origin يكون إضافة متصفح
-        (أو غايب لو الطلب جاي من أداة محلية). أي حاجة تانية تترفض."""
+        """من غير كود ربط خلاص (زي 3.9): الحماية الوحيدة إن الطلب جاي من إضافة
+        متصفح (أو من أداة محلية على نفس الجهاز من غير Origin). أي صفحة ويب
+        عادية بتبعت Origin بموقعها فبتترفض."""
         try:
             origin = (handler.headers.get("Origin") or "").strip()
-            if origin and not (origin.startswith("chrome-extension://")
-                               or origin.startswith("moz-extension://")):
-                return False
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
-            token = (handler.headers.get("X-MiniIDM-Token")
-                     or (q.get("token") or [""])[0] or "").strip()
-            return bool(token) and token.upper() == str(self.api_token).upper()
+            return (not origin) or origin.startswith("chrome-extension://") \
+                or origin.startswith("moz-extension://")
         except Exception:
             return False
 
@@ -1339,25 +1315,6 @@ class DownloadManagerApp:
         except Exception:
             pass
 
-    def _token_path(self):
-        return os.path.join(os.path.expanduser("~"), ".miniidm_api_token")
-
-    def _load_api_token(self):
-        """كود الربط المحفوظ من أول تشغيل — عشان ما يتغيرش كل مرة."""
-        try:
-            with open(self._token_path(), "r", encoding="utf-8") as f:
-                tok = f.read().strip().upper()
-            return tok if len(tok) >= 6 else ""
-        except Exception:
-            return ""
-
-    def _save_api_token(self, tok):
-        try:
-            with open(self._token_path(), "w", encoding="utf-8") as f:
-                f.write(tok)
-        except Exception:
-            pass
-
     def _state_path(self):
         return os.path.join(os.path.expanduser("~"), ".miniidm_state.json")
 
@@ -1468,16 +1425,8 @@ class DownloadManagerApp:
                            ("downloading", "waiting", "paused") for j in self.jobs)
         except Exception:
             busy = False
-        if not busy:
-            try:
-                quit_now = messagebox.askyesno(
-                    "إغلاق Mini IDM",
-                    "تقفل البرنامج خالص؟\n\nنعم = خروج نهائي\nلا = يفضل شغال جنب الساعة")
-            except Exception:
-                quit_now = False
-            if quit_now:
-                self._quit_app()
-                return
+        # زرار X بينزّل البرنامج جنب الساعة على طول من غير أي سؤال (زي IDM).
+        # الخروج النهائي من: قايمة الملف > خروج نهائي، أو من أيقونة جنب الساعة.
         self._hide_to_tray()
 
     def _quit_app(self):
@@ -1876,7 +1825,10 @@ class DownloadManagerApp:
                 # ملحوظة مهمة: دي بتتنده بعد كل ملف لوحده (الفيديو الأول وبعدين الصوت)،
                 # مش معناها إن الدمج بدأ — فمنعملش حاجة هنا، والدمج الحقيقي
                 # بيتعرف من pp_hook لما الـ Merger يبدأ فعلاً.
-                pass
+                # بنحتفظ بآخر ملف عشان ننقله لمجلد التصنيف بعد ما التحميل يخلص.
+                fn = d.get("filename")
+                if fn:
+                    job["_last_file"] = fn
 
         def pp_hook(d):
             """يتنده لما معالج ما بعد التحميل يبدأ/يخلص — الدمج الحقيقي بس."""
@@ -1970,6 +1922,15 @@ class DownloadManagerApp:
                         "مفيش ffmpeg مثبّت، والفيديو ده مفيهوش نسخة جاهزة (صوت+صورة مع بعض).\n"
                         "ثبّت ffmpeg من: Start > Mini IDM > Get ffmpeg"
                     )
+            # الفيديو/الصوت بيتنقل لمجلد التصنيف زي التحميلات المباشرة
+            try:
+                last_file = job.get("_last_file")
+                if last_file and os.path.exists(last_file):
+                    moved = self._move_to_category(last_file)
+                    if moved:
+                        job["saved_path"] = moved
+            except Exception as e:
+                self._log_error("video category move failed: " + str(e))
         finally:
             self._merging = False
 

@@ -9,14 +9,6 @@
   window.__miniIdmContentLoaded = true;
 
   const API = "http://127.0.0.1:8765";
-  // كود الربط: البرنامج بيطلبه مع كل طلب. بيتحفظ مرة واحدة في المتصفح.
-  async function apiToken() {
-    try {
-      const got = await chrome.storage.local.get("apiToken");
-      return got.apiToken || "";
-    } catch (e) { return ""; }
-  }
-
   const FILE_EXTS = [".mp4", ".mp3", ".mkv", ".webm", ".avi", ".mov",
                      ".zip", ".rar", ".7z", ".exe", ".msi", ".apk", ".pdf", ".iso"];
 
@@ -53,9 +45,8 @@
   }
 
   // كل الطلبات بتروح عن طريق الـ background مش من الصفحة نفسها:
-  // الصفحة لو بعتت fetch للبرنامج المحلي بهيدر كود الربط، المتصفح بيعمل
-  // طلب تحقق (preflight OPTIONS) والبرنامج مش بيرد عليه، فالطلب بيفشل.
-  // الـ background بيبعت من أصل الإضافة نفسه، فمفيش preflight ولا CORS.
+  // البرنامج بيرفض أي طلب جاي من صفحة ويب (بيعرفها من الـ Origin)، وبيقبل
+  // طلبات الإضافة بس. الـ background بيبعت من أصل الإضافة نفسه.
   async function callApp(path) {
     try {
       const res = await chrome.runtime.sendMessage({ type: "miniidm-call", path: path });
@@ -69,7 +60,6 @@
     const data = await callApp("/add?url=" + encodeURIComponent(url) +
       "&referer=" + encodeURIComponent(document.referrer || location.href) +
       "&ua=" + encodeURIComponent(navigator.userAgent));
-    if (data.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
     if (!data.status) { showToast("افتح برنامج Mini IDM الأول، وبعدين جرّب تاني", false); return; }
     if (data.ok) {
       showToast(data.message || ("⬇ تمت الإضافة إلى Mini IDM" + (label ? " — " + label : "") + " ✅"));
@@ -84,7 +74,6 @@
     const data = await callApp("/open?url=" + encodeURIComponent(url) +
       "&referer=" + encodeURIComponent(document.referrer || location.href) +
       "&ua=" + encodeURIComponent(navigator.userAgent));
-    if (data.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
     if (!data.status) { showToast("افتح برنامج Mini IDM الأول، وبعدين جرّب تاني", false); return; }
     showToast(data.message || "تم إرسال الرابط إلى البرنامج ✅", data.ok !== false);
   }
