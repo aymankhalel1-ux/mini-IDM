@@ -422,7 +422,7 @@ def _adaptive_conns_step(state, conns, speed):
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.11.6")
+        self.root.title("مدير التحميلات - Mini IDM 3.11.7")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
