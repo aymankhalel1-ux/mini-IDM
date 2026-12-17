@@ -131,6 +131,18 @@ class TestApiAuth(unittest.TestCase):
         self.assertFalse(self.check("/add?url=x", {"Origin": "https://www.youtube.com"}))
         self.assertFalse(self.check("/add?url=x", {"Origin": "null"}))
 
+    def test_subresource_requests_without_origin_rejected(self):
+        # <img src="http://127.0.0.1:8765/add?..."> مبعتش Origin، بس Sec-Fetch-Site ماليها
+        self.assertFalse(self.check("/add?url=x", {"Sec-Fetch-Site": "same-site"}))
+        self.assertFalse(self.check("/add?url=x", {"Sec-Fetch-Site": "cross-site"}))
+        self.assertFalse(self.check("/add?url=x", {"Sec-Fetch-Site": "same-origin"}))
+
+    def test_extension_requests_pass_sec_fetch_check(self):
+        # طلبات الـ background بتوصل بـ Sec-Fetch-Site: none أو من غيره
+        self.assertTrue(self.check("/add?url=x", {"Sec-Fetch-Site": "none"}))
+        self.assertTrue(self.check("/add?url=x", {"Sec-Fetch-Site": "none",
+                                                  "Origin": "chrome-extension://abc"}))
+
     def test_token_no_longer_required(self):
         # وجود توكن أو غيابه ما بيفرقش خلاص — الشرط الوحيد هو الـ Origin
         self.assertTrue(self.check("/add?url=x", {"Origin": "chrome-extension://abc",

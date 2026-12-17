@@ -422,7 +422,7 @@ def _adaptive_conns_step(state, conns, speed):
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.11.5")
+        self.root.title("مدير التحميلات - Mini IDM 3.11.6")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -866,8 +866,13 @@ class DownloadManagerApp:
         عادية بتبعت Origin بموقعها فبتترفض."""
         try:
             origin = (handler.headers.get("Origin") or "").strip()
-            return (not origin) or origin.startswith("chrome-extension://") \
-                or origin.startswith("moz-extension://")
+            if origin and not (origin.startswith("chrome-extension://")
+                               or origin.startswith("moz-extension://")):
+                return False
+            # طلبات الصفحات اللي مش بتبعت Origin (زي <img>) بتيجي بـ Sec-Fetch-Site
+            # ماليها same-site/cross-site، فبنرفضها. طلبات الإضافة بتيجي none أو غايبة.
+            site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            return site in ("", "none")
         except Exception:
             return False
 

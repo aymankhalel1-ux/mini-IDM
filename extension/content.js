@@ -110,6 +110,7 @@
   function ensureFloatBtn() {
     if (floatBtn && floatBtn.isConnected) return floatBtn;
     floatBtn = document.createElement("button");
+    floatBtn._miniIdmOwn = true;   // زرارنا إحنا — الفحص بيتخطاه
     floatBtn.textContent = "⬇ تحميل بـ Mini IDM";
     floatBtn.style.cssText = "position:fixed;z-index:2147483647;background:#1a73e8;color:#fff;"
       + "border:0;border-radius:6px;padding:6px 12px;font-size:13px;font-family:sans-serif;"
@@ -192,9 +193,10 @@
   document.addEventListener("mouseleave", () => { pointer.inWindow = false; scheduleHide(); });
 
   function watchFileLink(a) {
-    if (a._miniIdmWatched) return;
+    if (a._miniIdmWatched || a._miniIdmOwn) return;
     a._miniIdmWatched = true;
     const btn = document.createElement("button");
+    btn._miniIdmOwn = true;
     btn.textContent = "⬇";
     btn.title = "تحميل بـ Mini IDM";
     btn.style.cssText = "margin:0 4px;padding:0 6px;font-size:12px;cursor:pointer;"
@@ -214,10 +216,11 @@
   // رابط "تحميل" مش ملف مباشر (صفحة تحميل، رابط مختصر، زرار تحويل):
   // زرار ⬇ يبعت الرابط للبرنامج عشان يفحصه (جودات لو فيديو، أو تحميل مباشر)
   function watchDownloadLink(a) {
-    if (a._miniIdmWatched) return;
+    if (a._miniIdmWatched || a._miniIdmOwn) return;
     if (!a.getClientRects().length) return; // مخفي — سيبه
     a._miniIdmWatched = true;
     const btn = document.createElement("button");
+    btn._miniIdmOwn = true;
     btn.textContent = "⬇";
     btn.title = "تحميل بـ Mini IDM";
     btn.style.cssText = "margin:0 4px;padding:0 6px;font-size:12px;cursor:pointer;"
@@ -233,10 +236,11 @@
   // زرار "تحميل" نفسه (مش رابط): الزرار بيشتغل بجافاسكربت فمفيش رابط ناخده،
   // فالـ ⬇ اللي جنبه بيبعت رابط الصفحة الحالية للبرنامج عشان يفحصها
   function watchDownloadButton(el) {
-    if (el._miniIdmWatched) return;
+    if (el._miniIdmWatched || el._miniIdmOwn) return;
     if (!el.getClientRects().length) return; // مخفي — سيبه
     el._miniIdmWatched = true;
     const btn = document.createElement("button");
+    btn._miniIdmOwn = true;
     btn.textContent = "⬇";
     btn.title = "تحميل بـ Mini IDM";
     btn.style.cssText = "margin:0 4px;padding:0 6px;font-size:12px;cursor:pointer;"
