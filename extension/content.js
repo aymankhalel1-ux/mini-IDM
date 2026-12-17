@@ -52,39 +52,41 @@
     toast._timer = setTimeout(() => toast.remove(), 3500);
   }
 
-  async function sendToApp(url, label) {
+  // كل الطلبات بتروح عن طريق الـ background مش من الصفحة نفسها:
+  // الصفحة لو بعتت fetch للبرنامج المحلي بهيدر كود الربط، المتصفح بيعمل
+  // طلب تحقق (preflight OPTIONS) والبرنامج مش بيرد عليه، فالطلب بيفشل.
+  // الـ background بيبعت من أصل الإضافة نفسه، فمفيش preflight ولا CORS.
+  async function callApp(path) {
     try {
-      const res = await fetch(API + "/add?url=" + encodeURIComponent(url) +
-        "&referer=" + encodeURIComponent(document.referrer || location.href) +
-        "&ua=" + encodeURIComponent(navigator.userAgent),
-        { headers: { "X-MiniIDM-Token": await apiToken() } });
-      if (res.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
-      const data = await res.json();
-      if (data.ok) {
-        // البرنامج بيبعت رسالة مناسبة: إضافة مباشرة للملفات
-        showToast(data.message || ("⬇ تمت الإضافة إلى Mini IDM" + (label ? " — " + label : "") + " ✅"));
-      } else {
-        showToast(data.message || "تعذرت الإضافة", false);
-      }
+      const res = await chrome.runtime.sendMessage({ type: "miniidm-call", path: path });
+      return res || { status: 0, ok: false, message: "" };
     } catch (e) {
-      showToast("افتح برنامج Mini IDM الأول، وبعدين جرّب تاني", false);
+      return { status: 0, ok: false, message: "" };
+    }
+  }
+
+  async function sendToApp(url, label) {
+    const data = await callApp("/add?url=" + encodeURIComponent(url) +
+      "&referer=" + encodeURIComponent(document.referrer || location.href) +
+      "&ua=" + encodeURIComponent(navigator.userAgent));
+    if (data.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
+    if (!data.status) { showToast("افتح برنامج Mini IDM الأول، وبعدين جرّب تاني", false); return; }
+    if (data.ok) {
+      showToast(data.message || ("⬇ تمت الإضافة إلى Mini IDM" + (label ? " — " + label : "") + " ✅"));
+    } else {
+      showToast(data.message || "تعذرت الإضافة", false);
     }
   }
 
   // زرار الفيديو: الرابط بس يروح للبرنامج، والبرنامج بيفتح نافذته قدامك
   // عشان تختار الجودة وتدوس بدء التحميل — من غير تحميل أوتوماتيك
   async function openInApp(url) {
-    try {
-      const res = await fetch(API + "/open?url=" + encodeURIComponent(url) +
-        "&referer=" + encodeURIComponent(document.referrer || location.href) +
-        "&ua=" + encodeURIComponent(navigator.userAgent),
-        { headers: { "X-MiniIDM-Token": await apiToken() } });
-      if (res.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
-      const data = await res.json();
-      showToast(data.message || "تم إرسال الرابط إلى البرنامج ✅", data.ok !== false);
-    } catch (e) {
-      showToast("افتح برنامج Mini IDM الأول، وبعدين جرّب تاني", false);
-    }
+    const data = await callApp("/open?url=" + encodeURIComponent(url) +
+      "&referer=" + encodeURIComponent(document.referrer || location.href) +
+      "&ua=" + encodeURIComponent(navigator.userAgent));
+    if (data.status === 401) { showToast("الإضافة مش مربوطة بالبرنامج — افتح البرنامج واكتب كود الربط في الإضافة", false); return; }
+    if (!data.status) { showToast("افتح برنامج Mini IDM الأول، وبعدين جرّب تاني", false); return; }
+    showToast(data.message || "تم إرسال الرابط إلى البرنامج ✅", data.ok !== false);
   }
 
   function isYouTubeHost() {

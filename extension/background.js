@@ -83,6 +83,26 @@
     }
   }
 
+  // طلبات الـ content script بتيجي هنا: بنبعتها للبرنامج من أصل الإضافة
+  // نفسه (مش من الصفحة) عشان مفيش preflight ولا CORS، وكود الربط يفضل شغال.
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || msg.type !== "miniidm-call" || typeof msg.path !== "string") return;
+    if (msg.path[0] !== "/") { sendResponse({ status: 0, ok: false, message: "" }); return; }
+    (async () => {
+      try {
+        const res = await fetch(API + msg.path, {
+          headers: { "X-MiniIDM-Token": await apiToken() }
+        });
+        let data = {};
+        try { data = await res.json(); } catch (e) {}
+        sendResponse({ status: res.status, ok: !!data.ok, message: data.message || "" });
+      } catch (e) {
+        sendResponse({ status: 0, ok: false, message: "" });
+      }
+    })();
+    return true;
+  });
+
   chrome.downloads.onCreated.addListener(async (item) => {
     if (!isDownloadItem(item)) return;
     if (!(await appRunning())) return; // البرنامج مقفول — المتصفح يكمّل عادي

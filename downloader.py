@@ -422,7 +422,7 @@ def _adaptive_conns_step(state, conns, speed):
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.11.2")
+        self.root.title("مدير التحميلات - Mini IDM 3.11.3")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -914,6 +914,17 @@ class DownloadManagerApp:
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # الإضافة قفلت الاتصال قبل ما تقرأ الرد — مش مشكلة
+
+            def do_OPTIONS(self):
+                # طلب تحقق CORS: أي صفحة ويب بتبعت طلب للبرنامج بهيدر كود الربط
+                # المتصفح بيسأل الأول بهذا الطلب. لو مردّناش عليه الطلب كله بيفشل،
+                # فالرد هنا ضروري حتى لو الطلبات بتيجي من الـ background أصلًا.
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "X-MiniIDM-Token, Content-Type")
+                self.send_header("Access-Control-Max-Age", "600")
+                self.end_headers()
 
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
