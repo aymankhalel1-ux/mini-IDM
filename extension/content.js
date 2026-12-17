@@ -108,20 +108,44 @@
   const pointer = { x: -1, y: -1, inWindow: false };
 
   function ensureFloatBtn() {
-    if (floatBtn && floatBtn.isConnected) return floatBtn;
+    if (floatBtn) return floatBtn;
     floatBtn = document.createElement("button");
     floatBtn._miniIdmOwn = true;   // زرارنا إحنا — الفحص بيتخطاه
-    floatBtn.textContent = "⬇ تحميل بـ Mini IDM";
-    floatBtn.style.cssText = "position:fixed;z-index:2147483647;background:#1a73e8;color:#fff;"
-      + "border:0;border-radius:6px;padding:6px 12px;font-size:13px;font-family:sans-serif;"
-      + "cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.35);display:none;";
+    floatBtn.setAttribute("aria-label", "تحميل بـ Mini IDM");
+    floatBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">'
+      + '<path d="M12 3v11" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>'
+      + '<path d="M7 10.4 L12 15.4 L17 10.4" stroke="#fff" stroke-width="2.6"'
+      + ' stroke-linecap="round" stroke-linejoin="round"/>'
+      + '<path d="M5 20h14" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>'
+      + '</svg><span class="mini-idm-label">تحميل بـ Mini IDM</span>';
+    // دايرة واضحة وهي واقفة، وبتتوسّع لكبسولة بالكلام لما الماوس يقرب منها
+    floatBtn.style.cssText = "position:fixed;z-index:2147483647;display:none;"
+      + "align-items:center;justify-content:center;gap:9px;width:56px;height:56px;"
+      + "padding:0;overflow:hidden;background:linear-gradient(160deg,#2f8bff,#0b57d0);"
+      + "color:#fff;border:2px solid rgba(255,255,255,0.9);border-radius:50%;cursor:pointer;"
+      + "font:700 15px/1 sans-serif;direction:rtl;white-space:nowrap;"
+      + "box-shadow:0 6px 18px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.35);"
+      + "transition:width .18s ease, border-radius .18s ease;";
+    const label = floatBtn.querySelector(".mini-idm-label");
+    label.style.cssText = "opacity:0;transition:opacity .16s ease;";
     floatBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       if (currentVideo) openInApp(pageVideoUrl(currentVideo));
     });
-    floatBtn.addEventListener("mouseenter", () => clearTimeout(hideTimer));
-    floatBtn.addEventListener("mouseleave", scheduleHide);
-    (document.body || document.documentElement).appendChild(floatBtn);
+    floatBtn.addEventListener("mouseenter", () => {
+      clearTimeout(hideTimer);
+      floatBtn.style.width = "212px";
+      floatBtn.style.borderRadius = "28px";
+      label.style.opacity = "1";
+    });
+    floatBtn.addEventListener("mouseleave", () => {
+      floatBtn.style.width = "56px";
+      floatBtn.style.borderRadius = "50%";
+      label.style.opacity = "0";
+      scheduleHide();
+    });
+    document.body.appendChild(floatBtn);
     return floatBtn;
   }
 
@@ -199,8 +223,9 @@
     btn._miniIdmOwn = true;
     btn.textContent = "⬇";
     btn.title = "تحميل بـ Mini IDM";
-    btn.style.cssText = "margin:0 4px;padding:0 6px;font-size:12px;cursor:pointer;"
-      + "background:#1a73e8;color:#fff;border:0;border-radius:4px;vertical-align:middle;";
+    btn.style.cssText = "margin:0 5px;padding:3px 9px;font-size:15px;line-height:1.35;"
+      + "cursor:pointer;background:#0b57d0;color:#fff;border:0;border-radius:6px;"
+      + "vertical-align:middle;box-shadow:0 2px 6px rgba(0,0,0,0.25);";
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -223,8 +248,9 @@
     btn._miniIdmOwn = true;
     btn.textContent = "⬇";
     btn.title = "تحميل بـ Mini IDM";
-    btn.style.cssText = "margin:0 4px;padding:0 6px;font-size:12px;cursor:pointer;"
-      + "background:#1a73e8;color:#fff;border:0;border-radius:4px;vertical-align:middle;";
+    btn.style.cssText = "margin:0 5px;padding:3px 9px;font-size:15px;line-height:1.35;"
+      + "cursor:pointer;background:#0b57d0;color:#fff;border:0;border-radius:6px;"
+      + "vertical-align:middle;box-shadow:0 2px 6px rgba(0,0,0,0.25);";
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -243,8 +269,9 @@
     btn._miniIdmOwn = true;
     btn.textContent = "⬇";
     btn.title = "تحميل بـ Mini IDM";
-    btn.style.cssText = "margin:0 4px;padding:0 6px;font-size:12px;cursor:pointer;"
-      + "background:#1a73e8;color:#fff;border:0;border-radius:4px;vertical-align:middle;";
+    btn.style.cssText = "margin:0 5px;padding:3px 9px;font-size:15px;line-height:1.35;"
+      + "cursor:pointer;background:#0b57d0;color:#fff;border:0;border-radius:6px;"
+      + "vertical-align:middle;box-shadow:0 2px 6px rgba(0,0,0,0.25);";
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
