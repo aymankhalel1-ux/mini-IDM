@@ -422,7 +422,7 @@ def _adaptive_conns_step(state, conns, speed):
 class DownloadManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("مدير التحميلات - Mini IDM 3.11.3")
+        self.root.title("مدير التحميلات - Mini IDM 3.11.4")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -454,10 +454,12 @@ class DownloadManagerApp:
         # مستمع محلي لإضافة المتصفح: بيستقبل روابط من الإضافة على نفس الجهاز بس
         self._extension_listener_on = False
         self._server = None
-        # كود ربط الإضافة: عشوائي لكل تشغيل، والإضافة لازم تبعته مع كل طلب
+        # كود ربط الإضافة: بيتولد مرة واحدة بس ويفضل ثابت على الجهاز، فالمستخدم
+        # بيكتبه في الإضافة مرة واحدة وخلاص. لو الملف اتمسح بيتولد كود جديد.
         try:
             import secrets
-            self.api_token = secrets.token_hex(4).upper()
+            self.api_token = self._load_api_token() or secrets.token_hex(4).upper()
+            self._save_api_token(self.api_token)
         except Exception:
             self.api_token = "MINIIDM1"
         threading.Thread(target=self._start_extension_listener, daemon=True).start()
@@ -743,8 +745,8 @@ class DownloadManagerApp:
         try:
             messagebox.showinfo(
                 "Mini IDM",
-                "كود ربط الإضافة:\n\n%s\n\nاكتبه مرة واحدة في إضافة المتصفح. "
-                "الكود بيتغير كل مرة البرنامج يفتح، فلو الإضافة وقفت اطلبه من هنا تاني."
+                "كود ربط الإضافة:\n\n%s\n\nاكتبه مرة واحدة في إضافة المتصفح، "
+                "وهيفضل شغال معاك بعد كده حتى لو قفلت البرنامج وفتحته."
                 % self.api_token)
         except Exception:
             pass
@@ -1334,6 +1336,25 @@ class DownloadManagerApp:
             path = os.path.join(os.path.expanduser("~"), ".miniidm_error.log")
             with open(path, "a", encoding="utf-8") as f:
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + text + "\n")
+        except Exception:
+            pass
+
+    def _token_path(self):
+        return os.path.join(os.path.expanduser("~"), ".miniidm_api_token")
+
+    def _load_api_token(self):
+        """كود الربط المحفوظ من أول تشغيل — عشان ما يتغيرش كل مرة."""
+        try:
+            with open(self._token_path(), "r", encoding="utf-8") as f:
+                tok = f.read().strip().upper()
+            return tok if len(tok) >= 6 else ""
+        except Exception:
+            return ""
+
+    def _save_api_token(self, tok):
+        try:
+            with open(self._token_path(), "w", encoding="utf-8") as f:
+                f.write(tok)
         except Exception:
             pass
 
