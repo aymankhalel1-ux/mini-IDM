@@ -83,6 +83,72 @@
     }
   }
 
+  // ── زرار يوتيوب التلقائي (2.1) ─────────────────────────────────────
+  // صلاحية يوتيوب اختيارية: المستخدم بيدوس زرار في نافذة الإضافة مرة واحدة،
+  // وبعدها بنسجّل content script ليوتيوب — من غير أي صلاحية وقت التثبيت.
+  // السكريبت المسجّل بيتشغّل مع كل تحميل لصفحة يوتيوب، وبنشيله لو الصلاحية اتشالت.
+  const YT_ORIGINS = ["https://*.youtube.com/*"];
+  const YT_SCRIPT_ID = "mini-idm-youtube";
+  const YT_SCRIPT = {
+    id: YT_SCRIPT_ID,
+    matches: YT_ORIGINS,
+    js: ["content.js"],
+    runAt: "document_idle",
+    allFrames: false
+  };
+
+  async function hasYouTubePermission() {
+    try {
+      return await chrome.permissions.contains({ origins: YT_ORIGINS });
+    } catch (e) { return false; }
+  }
+
+  async function registeredYouTubeScript() {
+    try {
+      const reg = await chrome.scripting.getRegisteredContentScripts({ ids: [YT_SCRIPT_ID] });
+      return reg.length > 0;
+    } catch (e) { return false; }
+  }
+
+  // بنزامن التسجيل مع الصلاحية: موجودة = مسجّل، مش موجودة = مش مسجّل
+  async function syncYouTubeScript() {
+    const granted = await hasYouTubePermission();
+    const isRegistered = await registeredYouTubeScript();
+    if (!granted) {
+      if (!isRegistered) return;
+      try { await chrome.scripting.unregisterContentScripts({ ids: [YT_SCRIPT_ID] }); } catch (e) {}
+      return;
+    }
+    if (isRegistered) {
+      // مسجّل بالفعل — نحدّثه لو الملف اتغيّر في نسخة جديدة
+      try { await chrome.scripting.updateContentScripts([YT_SCRIPT]); } catch (e) {}
+      return;
+    }
+    try {
+      await chrome.scripting.registerContentScripts([YT_SCRIPT]);
+    } catch (e) {
+      // ممكن يكون اتسجّل في نفس اللحظة من نداء تاني — مش مشكلة
+      return;
+    }
+    // التابات المفتوحة على يوتيوب دلوقتي: السكريبت المسجّل بيشتغل مع أول
+    // تحميل للصفحة، فبنحقنه فيها فورًا عشان الزرار يظهر من غير ريفريش
+    try {
+      const tabs = await chrome.tabs.query({ url: YT_ORIGINS });
+      for (const tab of tabs) {
+        if (!tab.id) continue;
+        try {
+          await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+        } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
+  chrome.runtime.onInstalled.addListener(() => { syncYouTubeScript(); });
+  chrome.runtime.onStartup.addListener(() => { syncYouTubeScript(); });
+  chrome.permissions.onAdded.addListener(() => { syncYouTubeScript(); });
+  chrome.permissions.onRemoved.addListener(() => { syncYouTubeScript(); });
+  syncYouTubeScript();
+
   chrome.downloads.onCreated.addListener(async (item) => {
     if (!isDownloadItem(item)) return;
     if (!(await appRunning())) return; // البرنامج مقفول — المتصفح يكمّل عادي

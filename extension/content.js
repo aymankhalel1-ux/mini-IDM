@@ -4,6 +4,10 @@
 // تختار الجودة وتدوس بدء التحميل — من غير تحميل أوتوماتيك.
 // زرار رابط الملف المباشر: بيتضاف للطابور على طول (الملف ملهوش جودة).
 (function () {
+  // لو السكريبت اتحقن مرتين (يدوي + تلقائي على يوتيوب) ما نعملش نسختين
+  if (window.__miniIdmContentLoaded) return;
+  window.__miniIdmContentLoaded = true;
+
   const API = "http://127.0.0.1:8765";
   // كود الربط: البرنامج بيطلبه مع كل طلب. بيتحفظ مرة واحدة في المتصفح.
   async function apiToken() {
@@ -83,6 +87,12 @@
     }
   }
 
+  function isYouTubeHost() {
+    const h = location.hostname.toLowerCase();
+    return h === "youtube.com" || h.endsWith(".youtube.com")
+      || h === "youtu.be" || h.endsWith(".youtu.be");
+  }
+
   function pageVideoUrl(video) {
     const host = location.hostname;
     // يوتيوب: رابط الفيديو نفسه مش رابط تحميل، فبنبعت رابط الصفحة والبرنامج يفحصه
@@ -95,13 +105,19 @@
     return location.href;
   }
 
-  // زرار عائم واحد يظهر فوق الفيديو اللي الماوس عليه (زي IDM)
+  // زرار عائم واحد يظهر فوق الفيديو اللي الماوس جواه (زي IDM)
+  // يوتيوب بيحط طبقات شفافة فوق الفيديو، فحدث mouseenter على عنصر <video>
+  // نفسه ما بيوصلش خالص. فبدل ما نستنى الحدث ده، بنتابع مكان الماوس وبنشوف
+  // هو جوه مستطيل أي فيديو ظاهر ولا لأ — الطريقة دي بتعدّي الطبقات.
   let floatBtn = null;
   let currentVideo = null;
   let hideTimer = null;
+  let lastCheck = 0;
+  let checkTimer = null;
+  const pointer = { x: -1, y: -1, inWindow: false };
 
   function ensureFloatBtn() {
-    if (floatBtn) return floatBtn;
+    if (floatBtn && floatBtn.isConnected) return floatBtn;
     floatBtn = document.createElement("button");
     floatBtn.textContent = "⬇ تحميل بـ Mini IDM";
     floatBtn.style.cssText = "position:fixed;z-index:2147483647;background:#1a73e8;color:#fff;"
@@ -113,7 +129,7 @@
     });
     floatBtn.addEventListener("mouseenter", () => clearTimeout(hideTimer));
     floatBtn.addEventListener("mouseleave", scheduleHide);
-    document.body.appendChild(floatBtn);
+    (document.body || document.documentElement).appendChild(floatBtn);
     return floatBtn;
   }
 
@@ -122,23 +138,67 @@
     hideTimer = setTimeout(() => { if (floatBtn) floatBtn.style.display = "none"; }, 400);
   }
 
-  function showForVideo(video) {
+  // مستطيل الفيديو لو ظاهر فعلًا على الشاشة، وإلا null
+  function visibleRect(video) {
+    if (!video || !video.isConnected) return null;
+    const r = video.getBoundingClientRect();
+    if (r.width < 120 || r.height < 60) return null; // فيديو صغير أو مخفي — سيبه
+    if (r.bottom <= 0 || r.right <= 0) return null; // برّه الشاشة
+    if (r.top >= window.innerHeight || r.left >= window.innerWidth) return null;
+    const st = window.getComputedStyle(video);
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return null;
+    return r;
+  }
+
+  function showForVideo(video, r) {
     currentVideo = video;
     const btn = ensureFloatBtn();
-    const r = video.getBoundingClientRect();
-    if (r.width < 120 || r.height < 60) return; // فيديو صغير أو مخفي — سيبه
     btn.style.top = Math.max(8, r.top + 8) + "px";
     btn.style.left = Math.max(8, r.left + 8) + "px";
     btn.style.display = "block";
     clearTimeout(hideTimer);
   }
 
-  function watchVideo(video) {
-    if (video._miniIdmWatched) return;
-    video._miniIdmWatched = true;
-    video.addEventListener("mouseenter", () => showForVideo(video));
-    video.addEventListener("mouseleave", scheduleHide);
+  // فحص مكان الماوس: جوه مستطيل فيديو ظاهر = الزرار يظهر فوقه
+  function checkPointer() {
+    lastCheck = Date.now();
+    if (!pointer.inWindow) return;
+    let best = null;
+    let bestRect = null;
+    document.querySelectorAll("video").forEach((video) => {
+      const r = visibleRect(video);
+      if (!r) return;
+      if (pointer.x < r.left || pointer.x > r.right) return;
+      if (pointer.y < r.top || pointer.y > r.bottom) return;
+      // لو أكتر من فيديو تحت الماوس، نختار الأكبر (المشغّل الأساسي)
+      if (!bestRect || r.width * r.height > bestRect.width * bestRect.height) {
+        best = video;
+        bestRect = r;
+      }
+    });
+    if (best) showForVideo(best, bestRect);
+    else scheduleHide();
   }
+
+  // الفحص بيتنادى بحد أقصى كل ١٠٠ مللي (throttle) عشان الصفحة تفضل سريعة
+  function queueCheck() {
+    if (checkTimer) return;
+    const wait = Math.max(0, 100 - (Date.now() - lastCheck));
+    checkTimer = setTimeout(() => { checkTimer = null; checkPointer(); }, wait);
+  }
+
+  document.addEventListener("mousemove", (e) => {
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+    pointer.inWindow = true;
+    queueCheck();
+  }, { capture: true, passive: true });
+
+  // سكرول أو تغيير حجم: الفيديو بيتحرك تحت الماوس من غير ما يتحرك هو
+  document.addEventListener("scroll", () => { if (pointer.inWindow) queueCheck(); },
+    { capture: true, passive: true });
+  window.addEventListener("resize", () => { if (pointer.inWindow) queueCheck(); }, { passive: true });
+  document.addEventListener("mouseleave", () => { pointer.inWindow = false; scheduleHide(); });
 
   function watchFileLink(a) {
     if (a._miniIdmWatched) return;
@@ -199,12 +259,14 @@
   }
 
   function scan() {
-    document.querySelectorAll("video").forEach(watchVideo);
     document.querySelectorAll("a[href]").forEach((a) => {
       if (isFileLink(a.href)) watchFileLink(a);
-      else if (isDownloadText(a.textContent) || isDownloadText(a.href)
-               || isDownloadText(a.title)) watchDownloadLink(a);
+      // يوتيوب: بنكتفي بزرار الفيديو. قوايم يوتيوب فيها عناصر مكتوب عليها
+      // "Download"، ولو حطينا ⬇ جنبها هتبقى زحمة ومش مفيدة
+      else if (!isYouTubeHost() && (isDownloadText(a.textContent) || isDownloadText(a.href)
+               || isDownloadText(a.title))) watchDownloadLink(a);
     });
+    if (isYouTubeHost()) return;
     document.querySelectorAll("button").forEach((b) => {
       if (isDownloadText(b.textContent)) watchDownloadButton(b);
     });
