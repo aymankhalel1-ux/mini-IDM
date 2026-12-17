@@ -104,34 +104,37 @@ class TestCategories(unittest.TestCase):
 
 
 class TestApiAuth(unittest.TestCase):
+    """من غير كود ربط (3.11.5): القبول على الـ Origin بس — طلبات إضافة
+    المتصفح أو أداة محلية من غير Origin، وترفض أي صفحة ويب عادية."""
+
     class Handler:
         def __init__(self, path, headers):
             self.path = path
             self.headers = headers
 
     def setUp(self):
-        self.fake = type("F", (), {"_api_auth_ok": app.DownloadManagerApp._api_auth_ok,
-                                   "api_token": "A1B2C3D4"})()
+        self.fake = type("F", (), {"_api_auth_ok": app.DownloadManagerApp._api_auth_ok})()
 
     def check(self, path, headers):
         return self.fake._api_auth_ok(self.Handler(path, headers))
 
-    def test_token_accepted(self):
-        self.assertTrue(self.check("/add?url=x", {"X-MiniIDM-Token": "A1B2C3D4"}))
-        self.assertTrue(self.check("/add?url=x", {"X-MiniIDM-Token": "a1b2c3d4"}))
-        self.assertTrue(self.check("/add?url=x&token=A1B2C3D4", {}))
+    def test_extension_origin_accepted(self):
+        self.assertTrue(self.check("/add?url=x", {"Origin": "chrome-extension://abc"}))
+        self.assertTrue(self.check("/add?url=x", {"Origin": "moz-extension://xyz"}))
 
-    def test_missing_or_wrong_token_rejected(self):
-        self.assertFalse(self.check("/add?url=x", {}))
-        self.assertFalse(self.check("/add?url=x", {"X-MiniIDM-Token": "ZZZZ"}))
+    def test_local_tool_without_origin_accepted(self):
+        self.assertTrue(self.check("/add?url=x", {}))
+        self.assertTrue(self.check("/check", {}))
 
-    def test_foreign_origin_rejected(self):
-        self.assertFalse(self.check("/add?url=x", {"X-MiniIDM-Token": "A1B2C3D4",
-                                                   "Origin": "https://evil.example"}))
-        self.assertFalse(self.check("/add?url=x", {"X-MiniIDM-Token": "A1B2C3D4",
-                                                   "Origin": "null"}))
-        self.assertTrue(self.check("/add?url=x", {"X-MiniIDM-Token": "A1B2C3D4",
-                                                  "Origin": "chrome-extension://abc"}))
+    def test_web_page_origins_rejected(self):
+        self.assertFalse(self.check("/add?url=x", {"Origin": "https://evil.example"}))
+        self.assertFalse(self.check("/add?url=x", {"Origin": "https://www.youtube.com"}))
+        self.assertFalse(self.check("/add?url=x", {"Origin": "null"}))
+
+    def test_token_no_longer_required(self):
+        # وجود توكن أو غيابه ما بيفرقش خلاص — الشرط الوحيد هو الـ Origin
+        self.assertTrue(self.check("/add?url=x", {"Origin": "chrome-extension://abc",
+                                                  "X-MiniIDM-Token": "whatever"}))
 
 
 class TestAdaptiveConnections(unittest.TestCase):
@@ -254,3 +257,42 @@ class TestAdaptiveGating(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCategoryFolders(unittest.TestCase):
+    """التحميلات بتتنقل لمجلد التصنيف (فيديو/صوت/…) — التحميلات المباشرة
+    والفيديوهات بقوا بنفس الطريقة من 3.11.5."""
+
+    def test_category_names(self):
+        self.assertEqual(app._category_for("movie.mp4"), "فيديو")
+        self.assertEqual(app._category_for("song.MP3"), "صوت")
+        self.assertEqual(app._category_for("pack.rar"), "مضغوط")
+        self.assertEqual(app._category_for("setup.exe"), "برامج")
+        self.assertEqual(app._category_for("book.pdf"), "مستندات")
+        self.assertEqual(app._category_for("photo.jpg"), "صور")
+        self.assertEqual(app._category_for("weird.xyz"), "ملفات أخرى")
+
+    def test_move_into_category_folder(self):
+        import tempfile, shutil
+        with tempfile.TemporaryDirectory() as base:
+            fake = type("F", (), {"save_path": base, "_sort_on": True,
+                                  "_move_to_category": app.DownloadManagerApp._move_to_category})()
+            src = os.path.join(base, "clip.mp4")
+            with open(src, "wb") as f:
+                f.write(b"data")
+            moved = fake._move_to_category(src)
+            self.assertIsNotNone(moved)
+            self.assertEqual(os.path.dirname(moved), os.path.join(base, "فيديو"))
+            self.assertTrue(os.path.exists(moved))
+            self.assertFalse(os.path.exists(src))
+
+    def test_sort_off_leaves_file_alone(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as base:
+            fake = type("F", (), {"save_path": base, "_sort_on": False,
+                                  "_move_to_category": app.DownloadManagerApp._move_to_category})()
+            src = os.path.join(base, "clip.mp4")
+            with open(src, "wb") as f:
+                f.write(b"data")
+            self.assertIsNone(fake._move_to_category(src))
+            self.assertTrue(os.path.exists(src))
