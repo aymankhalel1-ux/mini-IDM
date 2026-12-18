@@ -739,7 +739,7 @@ class DownloadManagerApp:
         # والقوايم والأزرار يتكتبوا باللغة الصح من أول مرة
         _LANG = _saved_language()
         # رقم الإصدار بره الترجمة عشان ما يحتاجش تعديل في الجدول كل مرة
-        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.11.9")
+        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.12.0")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
