@@ -308,3 +308,315 @@ class TestCategoryFolders(unittest.TestCase):
                 f.write(b"data")
             self.assertIsNone(fake._move_to_category(src))
             self.assertTrue(os.path.exists(src))
+
+
+class TestTranslations(unittest.TestCase):
+    """جدول الترجمة (عربي/إنجليزي): أي نص عربي بيوصل للمستخدم لازم يكون له
+    مدخل في الجدول، والمفاتيح الغريبة بترجع عربي زي ما هي."""
+
+    @staticmethod
+    def _source_path():
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "downloader.py")
+
+    def arabic_strings_in_source(self):
+        """كل النصوص العربية المكتوبة في downloader.py (من غير جدول الترجمة نفسه
+        ومن غير الـ docstrings والكومنتات)."""
+        import ast
+        import re
+        with open(self._source_path(), encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+        skip = set()
+        # جدول الترجمة نفسه مستثنى — هو اللي بنقارن بيه
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(
+                    getattr(t, "id", "") == "_AR_EN" for t in node.targets):
+                for sub in ast.walk(node):
+                    skip.add(id(sub))
+        # الـ docstrings مش نصوص واجهة
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                 ast.AsyncFunctionDef)):
+                body = node.body
+                if (body and isinstance(body[0], ast.Expr)
+                        and isinstance(body[0].value, ast.Constant)
+                        and isinstance(body[0].value.value, str)):
+                    skip.add(id(body[0].value))
+        arabic = re.compile(r"[\u0600-\u06FF]")
+        found = {}
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and id(node) not in skip and arabic.search(node.value)):
+                found.setdefault(node.value, node.lineno)
+        return found
+
+    def test_every_arabic_string_has_an_entry(self):
+        missing = sorted((line, text) for text, line in self.arabic_strings_in_source().items()
+                         if text not in app._AR_EN)
+        self.assertEqual(missing, [], "نصوص عربية من غير ترجمة: %r" % (missing,))
+
+    def test_table_has_no_unused_keys(self):
+        used = set(self.arabic_strings_in_source())
+        unused = sorted(k for k in app._AR_EN if k not in used)
+        self.assertEqual(unused, [], "مفاتيح في الجدول مش مستخدمة: %r" % (unused,))
+
+    def test_arabic_comes_back_unchanged(self):
+        old = app._LANG
+        app._LANG = "ar"
+        try:
+            for key in app._AR_EN:
+                self.assertEqual(app._t(key), key)
+        finally:
+            app._LANG = old
+
+    def test_english_replaces_every_string(self):
+        old = app._LANG
+        app._LANG = "en"
+        try:
+            for key, value in app._AR_EN.items():
+                self.assertTrue(value, "ترجمة فاضية لـ %r" % (key,))
+                self.assertEqual(app._t(key), value)
+        finally:
+            app._LANG = old
+
+    def test_unknown_key_falls_back_to_the_arabic_original(self):
+        old = app._LANG
+        try:
+            for lang in ("ar", "en"):
+                app._LANG = lang
+                self.assertEqual(app._t("نص مش موجود في الجدول"),
+                                 "نص مش موجود في الجدول")
+                self.assertEqual(app._t("not a key"), "not a key")
+        finally:
+            app._LANG = old
+
+    def test_placeholders_match_between_arabic_and_english(self):
+        """نفس الأسماء في القالبين، وإلا الترجمة هترمي KeyError وقت التشغيل."""
+        import re
+        field = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)")
+        for key, value in app._AR_EN.items():
+            self.assertEqual(sorted(set(field.findall(key))), sorted(set(field.findall(value))),
+                             "مفاتيح القالب مش زي بعض: %r" % (key,))
+
+    def test_lookup_fills_placeholders(self):
+        old = app._LANG
+        try:
+            app._LANG = "ar"
+            self.assertEqual(app._t("أقصى سرعة: {mb} ميجا/ث", mb=2), "أقصى سرعة: 2 ميجا/ث")
+            self.assertEqual(app._t("عدد أجزاء التحميل: {n}", n=8), "عدد أجزاء التحميل: 8")
+            app._LANG = "en"
+            self.assertEqual(app._t("أقصى سرعة: {mb} ميجا/ث", mb=2), "Max speed: 2 MB/s")
+        finally:
+            app._LANG = old
+
+    def test_category_folders_stay_arabic_in_both_languages(self):
+        """أسماء مجلدات التصنيف على القرص — ما بتتغيرش مع اللغة."""
+        old = app._LANG
+        try:
+            for lang in ("ar", "en"):
+                app._LANG = lang
+                self.assertEqual(app._category_for("movie.mp4"), "فيديو")
+                self.assertEqual(app._category_for("weird.xyz"), "ملفات أخرى")
+        finally:
+            app._LANG = old
+
+    def test_direction_helpers(self):
+        old = app._LANG
+        try:
+            app._LANG = "ar"
+            self.assertFalse(app._ltr())
+            self.assertEqual(app._align(), "right")
+            self.assertEqual(app._anchor(), "e")
+            app._LANG = "en"
+            self.assertTrue(app._ltr())
+            self.assertEqual(app._align(), "left")
+            self.assertEqual(app._anchor(), "w")
+        finally:
+            app._LANG = old
+
+
+class TestLanguageState(unittest.TestCase):
+    """اللغة بتتحفظ في نفس ملف الحالة (~/.miniidm_state.json) وترجع منه،
+    من غير ما تضيّع باقي الإعدادات اللي في الملف."""
+
+    def test_language_round_trips_through_the_state_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            saved = {"geometry": "700x620", "zoomed": False, "queue_visible": True,
+                     "preferred_browser": "chrome", "parts": 8, "speed_limit": 0,
+                     "language": "en"}
+            self.assertTrue(app._save_state_file(saved, path))
+            loaded = app._load_state_file(path)
+            self.assertEqual(app._state_language(loaded), "en")
+            # باقي الإعدادات ما بتضيعش
+            self.assertEqual(loaded["geometry"], "700x620")
+            self.assertEqual(loaded["preferred_browser"], "chrome")
+            self.assertEqual(loaded["parts"], 8)
+
+    def test_default_is_arabic(self):
+        self.assertEqual(app._state_language({}), "ar")
+        self.assertEqual(app._state_language({"language": ""}), "ar")
+        self.assertEqual(app._state_language({"language": "fr"}), "ar")
+        self.assertEqual(app._state_language(None), "ar")
+
+    def test_missing_or_broken_file_reads_as_empty(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            missing = os.path.join(folder, "nope.json")
+            self.assertEqual(app._load_state_file(missing), {})
+            broken = os.path.join(folder, "broken.json")
+            with open(broken, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            self.assertEqual(app._load_state_file(broken), {})
+            self.assertEqual(app._state_language(app._load_state_file(broken)), "ar")
+
+    def test_saved_language_uses_the_state_file(self):
+        """نفس اللي بيحصل عند تشغيل البرنامج: اللغة بتتقرأ قبل بناء الواجهة."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            original = app._state_file
+            app._state_file = lambda: path
+            try:
+                self.assertEqual(app._saved_language(), "ar")
+                app._save_state_file({"language": "en"})
+                self.assertEqual(app._saved_language(), "en")
+                app._save_state_file({"language": "ar"})
+                self.assertEqual(app._saved_language(), "ar")
+            finally:
+                app._state_file = original
+
+
+class _FakeRoot:
+    """نافذة وهمية: بتسجّل القايمة اللي بتتحط على النافذة من غير ما تفتح أي حاجة."""
+
+    def __init__(self):
+        self.menu = None
+        self.children = []
+
+    def __getitem__(self, key):
+        if key == "menu":
+            return self.menu
+        raise KeyError(key)
+
+    def config(self, **kw):
+        if "menu" in kw:
+            self.menu = kw["menu"]
+
+    def winfo_children(self):
+        return list(self.children)
+
+    # نفس الواجهة اللي Tk بيوفّرها والبرنامج بيستخدمها
+    def iconify(self):
+        pass
+
+    def after(self, *a, **k):
+        pass
+
+    def after_idle(self, fn, *a):
+        fn()
+
+
+class _FakeMenu:
+    """قايمة وهمية بتسجّل العناصر اللي بتتضاف عليها."""
+
+    def __init__(self, *a, **k):
+        self.items = []
+        self.destroyed = False
+
+    def add_command(self, **kw):
+        self.items.append(kw.get("label"))
+
+    def add_cascade(self, **kw):
+        self.items.append(kw.get("label"))
+
+    def add_checkbutton(self, **kw):
+        self.items.append(kw.get("label"))
+
+    def add_radiobutton(self, **kw):
+        self.items.append(kw.get("label"))
+
+    def add_separator(self):
+        self.items.append("-")
+
+    def destroy(self):
+        self.destroyed = True
+
+
+class TestLanguageSwitch(unittest.TestCase):
+    """تغيير اللغة بيعيد بناء الواجهة في نفس العملية: القايمة بتتبني باللغة
+    الجديدة والطابور والإعدادات بيفضلوا زي ما هم."""
+
+    def build_app(self):
+        import threading
+        a = object.__new__(app.DownloadManagerApp)
+        a.root = _FakeRoot()
+        a._speed_limit = 0
+        a._sort_on = True
+        a._clip_on = False
+        a._status_text = "جاهز للتحميل"
+        a._progress_value = 0.0
+        a.queue_visible = True
+        a.save_path = "/tmp/downloads"
+        a._parts_value = 8
+        a._active_job = None
+        a.available_qualities = {"فيديو - 720p — ≈ 5 ميجا": "best[height<=720]"}
+        a._qualities_url = "https://example.com/v"
+        a._quality_dialog_open = False
+        a.jobs = [{"id": 1, "title": "a.mp4", "status": "waiting", "removed": False,
+                   "status_tpl": "في الانتظار", "status_args": {}, "progress": 0.0}]
+        a._queue_lock = threading.Lock()
+        a._ui_refresh_pending = False
+        a.status_label = types.SimpleNamespace(config=lambda **k: None)
+        a.progress_bar = types.SimpleNamespace(config=lambda **k: None)
+        a.saved = []
+        a._save_window_state = lambda: a.saved.append({"lang": app._LANG})
+        return a
+
+    def test_switch_rebuilds_the_menu_and_keeps_the_queue(self):
+        old_lang, old_menu = app._LANG, app.tk.Menu
+        app._LANG = "ar"
+        app.tk.Menu = _FakeMenu
+        try:
+            a = self.build_app()
+            a._build_ui()
+            self.assertEqual(a.root.menu.items[0], "الملف")
+            self.assertEqual(a.root.menu.items[1], "English")
+
+            a._switch_language()
+
+            self.assertEqual(app._LANG, "en")
+            self.assertEqual(a.saved, [{"lang": "en"}])        # اللغة اتحفظت
+            self.assertEqual(a.root.menu.items[0], "File")      # الواجهة بقت إنجليزي
+            self.assertEqual(a.root.menu.items[1], "العربية")
+            self.assertEqual(len(a.jobs), 1)                    # الطابور ما ضاعش
+            self.assertEqual(a.available_qualities, {})         # الجودات القديمة اتشالت
+            self.assertFalse(a._clip_on)                        # الإعدادات زي ما هي
+            self.assertEqual(a._parts_value, 8)
+
+            a._switch_language()
+
+            self.assertEqual(app._LANG, "ar")
+            self.assertEqual(a.root.menu.items[0], "الملف")
+            self.assertEqual(len(a.jobs), 1)
+        finally:
+            app._LANG = old_lang
+            app.tk.Menu = old_menu
+
+    def test_queue_status_renders_in_the_current_language(self):
+        old_lang = app._LANG
+        try:
+            a = self.build_app()
+            app._LANG = "ar"
+            self.assertEqual(a._job_status_text(a.jobs[0]), "في الانتظار")
+            app._LANG = "en"
+            self.assertEqual(a._job_status_text(a.jobs[0]), "Waiting")
+            a._set_job_status(a.jobs[0], "فشل ❌: {err}", err="timeout")
+            self.assertEqual(a._job_status_text(a.jobs[0]), "Failed ❌: timeout")
+            # نص تقدم جاهز بأرقام بيلغي القالب الثابت
+            a._set_job_progress(a.jobs[0], "Downloading 5%", 5)
+            self.assertEqual(a._job_status_text(a.jobs[0]), "Downloading 5%")
+        finally:
+            app._LANG = old_lang
