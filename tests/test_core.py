@@ -638,7 +638,14 @@ class _FakeApp:
     DIRECT_EXTS = app.DownloadManagerApp.DIRECT_EXTS
     _parts_count = app.DownloadManagerApp._parts_count
     _safe_filename = app.DownloadManagerApp._safe_filename
-    _set_job_status = lambda self, job, text: job.__setitem__("status_text", text)
+    _set_job_status = lambda self, job, text, **kw: job.__setitem__("status_text", text)
+
+    def __getattr__(self, name):
+        """أي دالة تانية في البرنامج بنستخدمها زي ما هي (من غير Tk)."""
+        fn = getattr(app.DownloadManagerApp, name, None)
+        if callable(fn):
+            return fn.__get__(self, type(self))
+        raise AttributeError(name)
     _log_error = lambda self, m: self._log.append(str(m))
     _set_job_progress = lambda self, job, text, pct: (job.__setitem__("status_text", text),
                                                      job.__setitem__("progress", pct))
@@ -798,3 +805,222 @@ class TestDirectDownloadRules(unittest.TestCase):
         with mock.patch.object(app.requests, "get", return_value=r):
             got = self.fake._resolve_from_html("https://example.com/page")
         self.assertEqual(got, "https://example.com/files/movie.mp4")
+
+
+class TestResilience(unittest.TestCase):
+    """التحسينات: إعادة المحاولة، الرجوع لاتصال واحد، وتشخيص الرفض."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="miniidm-res-")
+        self.fake = _FakeApp(self.tmp)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _files(self):
+        import os
+        out = []
+        for root, _d, fs in os.walk(self.tmp):
+            for fn in fs:
+                if not fn.endswith((".part", ".json")):
+                    out.append(os.path.join(root, fn))
+        return out
+
+    def _serve(self, handler_cls):
+        import http.server, threading
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d/f.bin" % srv.server_address[1]
+
+    def test_single_part_retries_after_dropped_connection(self):
+        import http.server
+        body = b"z" * 400000
+        state = {"hits": 0}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                if rng == "bytes=0-0":
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", "bytes 0-0/%d" % len(body))
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(body[:1])
+                    return
+                state["hits"] += 1
+                if state["hits"] == 1:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body[:150000])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    try:
+                        self.connection.close()
+                    except Exception:
+                        pass
+                    return
+                if rng:
+                    start = int(rng.split("=")[1].split("-")[0])
+                    chunk = body[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range",
+                                     "bytes %d-%d/%d" % (start, len(body) - 1, len(body)))
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        url = self._serve(H)
+        job = _new_job(url)
+        self.fake._download_direct_file(job)
+        files = self._files()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(os.path.getsize(files[0]), len(body))
+        self.assertGreaterEqual(state["hits"], 2)
+
+    def test_multi_part_survives_one_dropped_connection(self):
+        import http.server
+        body = b"q" * (3 * 1024 * 1024)
+        state = {"gets": 0}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                if rng == "bytes=0-0":
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", "bytes 0-0/%d" % len(body))
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(body[:1])
+                    return
+                state["gets"] += 1
+                if state["gets"] == 1:
+                    # نبدأ نرد بالجزء المطلوب ونقطع في النص
+                    a, b = rng.split("=")[1].split("-")
+                    start = int(a)
+                    end = int(b) if b else len(body) - 1
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range",
+                                     "bytes %d-%d/%d" % (start, end, len(body)))
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.end_headers()
+                    self.wfile.write(body[start:start + 1000])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    try:
+                        self.connection.close()
+                    except Exception:
+                        pass
+                    return
+                start, end = 0, len(body) - 1
+                if rng:
+                    spec = rng.split("=")[1]
+                    a, b = spec.split("-")
+                    start = int(a)
+                    end = int(b) if b else len(body) - 1
+                chunk = body[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Range",
+                                 "bytes %d-%d/%d" % (start, end, len(body)))
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        url = self._serve(H)
+        job = _new_job(url)
+        self.fake._download_direct_file(job)
+        files = self._files()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(os.path.getsize(files[0]), len(body))
+        # الاتصال اللي قطع اتعامل معاه كإعادة محاولة، مش كفشل للتحميل كله
+        self.assertIsNone(job.get("_multi_error"))
+
+    def test_403_names_the_site_and_the_reason(self):
+        import http.server
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        url = self._serve(H)
+        job = _new_job(url)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.fake._download_direct_file(job)
+        msg = str(ctx.exception)
+        self.assertIn("403", msg)
+        self.assertIn("127.0.0.1", msg)
+        self.assertIn("رافض", msg)
+
+    def test_cloudflare_page_explains_the_block(self):
+        import http.server
+
+        page = ("<html><head><title>Just a moment...</title></head>"
+                "<body>Checking your browser before accessing. "
+                "Enable JavaScript and cookies to continue.</body></html>").encode()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+
+        url = self._serve(H)
+        job = _new_job(url.replace("/f.bin", "/watch/movie"))
+        with self.assertRaises(RuntimeError) as ctx:
+            self.fake._download_direct_file(job)
+        self.assertIn("Cloudflare", str(ctx.exception))

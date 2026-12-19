@@ -263,6 +263,33 @@ _AR_EN = {
     # --- ردود إضافة المتصفح ---
     "مسار غير معروف": "Unknown path",
     "رابط غير صالح": "Invalid link",
+    "الموقع بيعمل فحص حماية (زي Cloudflare) قبل ما يديك الملف، "
+    "والبرنامج مش قادر يعدّيه لوحده.\n"
+    "افتح اللينك في المتصفح، استنى الصفحة تفتح، وبعدين دوس زرار "
+    "التحميل من الإضافة — كده الطلب بيخرج من المتصفح نفسه.":
+        "This site runs a protection check (like Cloudflare) before it serves the file, "
+        "and the app cannot pass it on its own.\nOpen the link in the browser, wait for "
+        "the page to load, then click the extension's download button so the request "
+        "comes from the browser itself.",
+    "الموقع طالب تأكيد إنك مش روبوت قبل التحميل.\n"
+    "افتح اللينك في المتصفح وعدّي التأكيد، وبعدين دوس زرار التحميل "
+    "من الإضافة.":
+        "The site wants a human check before the download.\nOpen the link in the browser, "
+        "pass the check, then click the extension's download button.",
+    "محتاج تسجيل دخول": "sign-in required",
+    "الموقع رافض التحميل المباشر": "the site refuses direct downloads",
+    "طلبات كتير على الموقع في وقت قصير": "too many requests in a short time",
+    "الموقع واقع أو بيحمي نفسه": "the site is down or protecting itself",
+    "{host} رجّع {code} — {why}.\n"
+    "افتح اللينك في المتصفح ودوس زرار التحميل من الإضافة، "
+    "لأن الطلب كده بيخرج من المتصفح ومعاه الكوكيز.":
+        "{host} returned {code} - {why}.\nOpen the link in the browser and click the "
+        "extension's download button, so the request goes out from the browser with "
+        "its cookies.",
+    "التحميل المتعدد فشل — بحاول باتصال واحد":
+        "Multi-connection download failed - retrying with a single connection",
+    "الاتصال قطع — بحاول تاني ({n}/{total})...":
+        "Connection dropped - retrying ({n}/{total})...",
     "الرابط موجود في الطابور بالفعل": "This link is already in the queue",
     "تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل":
         "Link sent to the app - pick a quality and click Start download",
@@ -745,7 +772,7 @@ class DownloadManagerApp:
         # والقوايم والأزرار يتكتبوا باللغة الصح من أول مرة
         _LANG = _saved_language()
         # رقم الإصدار بره الترجمة عشان ما يحتاجش تعديل في الجدول كل مرة
-        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.12.1")
+        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.13.0")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -2696,6 +2723,24 @@ class DownloadManagerApp:
             base = r.url
         except Exception:
             return None
+        self._resolve_note = ""
+        low = html[:4000].lower()
+        if any(k in low for k in ("just a moment", "cf-chl", "cf-mitigated",
+                                  "attention required", "checking your browser",
+                                  "enable javascript and cookies",
+                                  "verify you are human")):
+            host = urllib.parse.urlparse(base).netloc or base
+            self._resolve_note = _t(
+                "الموقع بيعمل فحص حماية (زي Cloudflare) قبل ما يديك الملف، "
+                "والبرنامج مش قادر يعدّيه لوحده.\n"
+                "افتح اللينك في المتصفح، استنى الصفحة تفتح، وبعدين دوس زرار "
+                "التحميل من الإضافة — كده الطلب بيخرج من المتصفح نفسه.",
+                host=host)
+        elif "captcha" in low or "are you a robot" in low:
+            self._resolve_note = _t(
+                "الموقع طالب تأكيد إنك مش روبوت قبل التحميل.\n"
+                "افتح اللينك في المتصفح وعدّي التأكيد، وبعدين دوس زرار التحميل "
+                "من الإضافة.")
         wanted = urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1]).lower()
         cands = re.findall(r'href=["\']([^"\']+)["\']', html, re.I)
         best, best_score, ties = None, 0, 0
@@ -2749,6 +2794,18 @@ class DownloadManagerApp:
         hdrs.setdefault("User-Agent", BROWSER_UA)
         hdrs.setdefault("Accept", "*/*")
         head = self._head_or_probe(url, hdrs)
+        code = int(getattr(head, "status_code", 200) or 200)
+        if code in (401, 403, 429, 503):
+            host = urllib.parse.urlparse(url).netloc or url
+            why = {401: _t("محتاج تسجيل دخول"),
+                   403: _t("الموقع رافض التحميل المباشر"),
+                   429: _t("طلبات كتير على الموقع في وقت قصير"),
+                   503: _t("الموقع واقع أو بيحمي نفسه")}[code]
+            raise RuntimeError(_t(
+                "{host} رجّع {code} — {why}.\n"
+                "افتح اللينك في المتصفح ودوس زرار التحميل من الإضافة، "
+                "لأن الطلب كده بيخرج من المتصفح ومعاه الكوكيز.",
+                host=host, code=code, why=why))
         total = int(head.headers.get("content-length") or 0)
         ranges = (head.headers.get("accept-ranges") or "").lower()
         filename = self._direct_filename(url, head)
@@ -2774,6 +2831,9 @@ class DownloadManagerApp:
                     job["url"] = real
                     self._set_job_status(job, "لقيت لينك الملف جوه الصفحة — بحاول تاني")
                     return self._download_direct_file(job, num_threads)
+            note = getattr(self, "_resolve_note", "")
+            if note:
+                raise RuntimeError(note)
             raise RuntimeError(_t(
                 "اللينك ده صفحة ويب مش ملف مباشر.\n"
                 "افتح اللينك في المتصفح ودوس زرار التحميل، أو انسخ لينك الملف نفسه."))
@@ -2792,41 +2852,73 @@ class DownloadManagerApp:
         if ranges != "bytes" or (total and total < 1024 * 1024):
             self._download_single_part(job, filepath, part_path, hdrs, total)
             return
-        self._download_multi_part(job, filepath, part_path, state_path, hdrs,
-                                  total, num_threads)
+        try:
+            self._download_multi_part(job, filepath, part_path, state_path, hdrs,
+                                      total, num_threads)
+        except (_Paused, _Aborted):
+            raise
+        except (requests.exceptions.RequestException, RuntimeError) as e:
+            # لو التحميل المتعدد فشل (الموقع بيرفض اتصالات كتير، أو مش بيدعم
+            # Range فعلًا)، بنجرب اتصال واحد من الأول بدل ما نرمي فشل للمستخدم.
+            self._set_job_status(job, "التحميل المتعدد فشل — بحاول باتصال واحد")
+            for f in (part_path, state_path):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            if not (isinstance(e, RuntimeError) and str(e) == "no-range"):
+                job["_multi_error"] = str(e)[:200]
+            self._download_single_part(job, filepath, part_path, hdrs, total)
 
     def _download_single_part(self, job, filepath, part_path, hdrs, total):
-        """خيط واحد، مع استكمال من .part لو موجود."""
+        """خيط واحد، مع استكمال من .part لو موجود، وإعادة محاولة لو الاتصال قطع.
+
+        الاتصال اللي بيقطع في نص الملف (RemoteDisconnected / ChunkedEncoding)
+        كان بيرمي التحميل كله ويعيده من الأول. دلوقتي بنحاول تاني من نفس
+        المكان اللي وقفنا عنده، ٣ مرات، وبعدها بس بنقول فشل."""
         start_from = os.path.getsize(part_path) if os.path.exists(part_path) else 0
         if total and start_from >= total:
             self._finish_part_file(job, filepath, part_path, part_path + ".json", total)
             return
         sess = requests.Session()
-        h = dict(hdrs)
-        if start_from:
-            h["Range"] = f"bytes={start_from}-"
-        resp = sess.get(job["url"], headers=h, stream=True, timeout=20)
-        if start_from and resp.status_code != 206:
-            start_from = 0
-            resp = sess.get(job["url"], headers=hdrs, stream=True, timeout=20)
-        resp.raise_for_status()
-        total = total or int(resp.headers.get("content-length") or 0)
         done = start_from
         job["_speed"] = {"t0": time.time(), "b0": done, "ui": 0.0}
         window = {"bytes": 0, "t": time.time()}
-        try:
-            with open(part_path, "ab" if start_from else "wb") as f:
-                for data in resp.iter_content(chunk_size=131072):
-                    if job["pause_event"].is_set():
-                        raise _Paused()
-                    if not data:
-                        continue
-                    f.write(data)
-                    done += len(data)
-                    self._report_progress(job, done, total, _t("جاري التحميل: "))
-                    self._throttle(window, len(data), self._speed_limit)
-        finally:
-            resp.close()
+        tries = 3
+        for attempt in range(1, tries + 1):
+            h = dict(hdrs)
+            if done:
+                h["Range"] = f"bytes={done}-"
+            try:
+                resp = sess.get(job["url"], headers=h, stream=True, timeout=20)
+                if done and resp.status_code != 206:
+                    done = 0
+                    resp = sess.get(job["url"], headers=hdrs, stream=True, timeout=20)
+                resp.raise_for_status()
+                total = total or int(resp.headers.get("content-length") or 0)
+                try:
+                    with open(part_path, "ab" if done else "wb") as f:
+                        for data in resp.iter_content(chunk_size=131072):
+                            if job["pause_event"].is_set():
+                                raise _Paused()
+                            if not data:
+                                continue
+                            f.write(data)
+                            done += len(data)
+                            self._report_progress(job, done, total, _t("جاري التحميل: "))
+                            self._throttle(window, len(data), self._speed_limit)
+                finally:
+                    resp.close()
+                break
+            except _Paused:
+                raise
+            except (requests.exceptions.RequestException, OSError) as e:
+                if attempt >= tries or job["pause_event"].is_set():
+                    raise
+                self._set_job_status(
+                    job, "الاتصال قطع — بحاول تاني ({n}/{total})...",
+                    n=attempt, total=tries)
+                time.sleep(min(2 ** attempt, 6))
         # بعض السيرفرات بتعلن حجم أصغر من الملف الحقيقي (raw.githubusercontent
         # مثلًا بيقول 2063 والملف 4777). لو وصل أكتر من المعلن، يبقى الملف كامل
         # والحجم المعلن هو الغلط — نصدّق اللي وصل. النقص الحقيقي لسه بيفشل.
@@ -3025,8 +3117,10 @@ class DownloadManagerApp:
                             with lock:
                                 seg["active"] = False
                             return
-                        except RuntimeError as e:
-                            if str(e) == "no-range":
+                        except (RuntimeError, requests.exceptions.RequestException) as e:
+                            # قطع الاتصال (RemoteDisconnected / رد ناقص) مش سبب
+                            # كفاية لضرب التحميل كله — بنعيد الجزء ده من مكانه.
+                            if isinstance(e, RuntimeError) and str(e) == "no-range":
                                 with lock:
                                     seg["active"] = False
                                 raise
