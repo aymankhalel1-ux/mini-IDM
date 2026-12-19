@@ -7,39 +7,39 @@ import sys
 import types
 import unittest
 
-# --- tkinter مش موجود على سيرفرات لينكس فاضية: نعمل بديل بسيط عشان الاستيراد ينجح ---
-try:
-    import tkinter  # noqa: F401
-except Exception:  # pragma: no cover
-    class _Any:
-        def __init__(self, *a, **k):
-            pass
+# --- بديل بسيط لـ tkinter، بنستخدمه دايمًا مش بس لما tkinter ناقص ---
+# كده الاختبارات مش محتاجة شاشة، ونتيجتها واحدة على أي جهاز أو سيرفر
+# (على GitHub Actions tkinter موجود لكن مفيش default root فكان بيقع).
+class _Any:
+    def __init__(self, *a, **k):
+        pass
 
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+tk = types.ModuleType("tkinter")
+for name in ("Tk", "Toplevel", "Menu", "StringVar", "BooleanVar", "IntVar",
+             "Frame", "Label", "Canvas", "PhotoImage", "Text"):
+    setattr(tk, name, _Any)
+tk.END = "end"
+sys.modules["tkinter"] = tk
+
+ttk = types.ModuleType("tkinter.ttk")
+for name in ("Frame", "Label", "Button", "Entry", "Combobox", "Treeview",
+             "Progressbar", "LabelFrame", "Notebook", "Style", "Scrollbar",
+             "Checkbutton"):
+    setattr(ttk, name, _Any)
+sys.modules["tkinter.ttk"] = ttk
+
+for sub in ("filedialog", "messagebox", "font", "simpledialog"):
+    _mod = types.ModuleType("tkinter." + sub)
+
+    class _Mod:
         def __getattr__(self, name):
-            return lambda *a, **k: None
+            return _Any
 
-    tk = types.ModuleType("tkinter")
-    for name in ("Tk", "Toplevel", "Menu", "StringVar", "BooleanVar", "IntVar",
-                 "Frame", "Label", "Canvas", "PhotoImage", "Text"):
-        setattr(tk, name, _Any)
-    tk.END = "end"
-    sys.modules["tkinter"] = tk
-
-    ttk = types.ModuleType("tkinter.ttk")
-    for name in ("Frame", "Label", "Button", "Entry", "Combobox", "Treeview",
-                 "Progressbar", "LabelFrame", "Notebook", "Style", "Scrollbar",
-                 "Checkbutton"):
-        setattr(ttk, name, _Any)
-    sys.modules["tkinter.ttk"] = ttk
-
-    for sub in ("filedialog", "messagebox", "font", "simpledialog"):
-        mod = types.ModuleType("tkinter." + sub)
-
-        class _Mod:
-            def __getattr__(self, name):
-                return _Any
-
-        sys.modules["tkinter." + sub] = _Mod()
+    sys.modules["tkinter." + sub] = _Mod()
 
 try:
     import requests  # noqa: F401
