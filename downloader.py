@@ -731,6 +731,12 @@ def _adaptive_conns_step(state, conns, speed):
     return "hold", conns
 
 
+# مواقع كتير (ويكيبيديا، سينماناو، وغيرهم) بترفض طلبات من غير User-Agent
+# بتاع متصفح حقيقي، فبتضرب 403. ده الافتراضي لما مفيش UA جاي من الإضافة.
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
 class DownloadManagerApp:
     def __init__(self, root):
         global _LANG
@@ -739,7 +745,7 @@ class DownloadManagerApp:
         # والقوايم والأزرار يتكتبوا باللغة الصح من أول مرة
         _LANG = _saved_language()
         # رقم الإصدار بره الترجمة عشان ما يحتاجش تعديل في الجدول كل مرة
-        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.12.0")
+        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.12.1")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -2535,14 +2541,45 @@ class DownloadManagerApp:
 
     # ===== محرك التحميل المباشر (2.5) =====
     def _head_or_probe(self, url, hdrs=None):
-        """HEAD عادي؛ لو الموقع رفضه نجرب طلب صغير بـ Range."""
+        """HEAD عادي؛ لو الموقع رفضه نجرب طلب صغير بـ Range.
+        وبعض المواقع بتكذب في Content-Length بتاع HEAD (مثال حقيقي:
+        raw.githubusercontent بيرجّع 2063 والملف الحقيقي 4777)، فبنتأكد
+        بـ Range 0-0 وناخد الرقم الحقيقي من Content-Range."""
         hdrs = dict(hdrs or {})
+        head = None
         try:
             h = requests.head(url, allow_redirects=True, timeout=20, headers=hdrs)
             if h.status_code < 400:
-                return h
+                head = h
+        except Exception:
+            head = None
+        try:
+            probe = requests.get(url, headers=dict(hdrs, **{"Range": "bytes=0-0"}),
+                                 stream=True, timeout=20)
+            real_total = 0
+            if probe.status_code == 206:
+                m = re.search(r"/(\d+)\s*$",
+                              (probe.headers.get("content-range") or "").strip())
+                if m:
+                    real_total = int(m.group(1))
+            try:
+                probe.close()
+            except Exception:
+                pass
+            if real_total and (head is None
+                               or int(head.headers.get("content-length") or 0) != real_total):
+                class _P:
+                    pass
+                p = _P()
+                p.headers = dict(head.headers) if head is not None else {}
+                p.headers["content-length"] = str(real_total)
+                p.headers.setdefault("accept-ranges", "bytes")
+                p.status_code = 200
+                return p
         except Exception:
             pass
+        if head is not None:
+            return head
         return requests.get(url, headers=dict(hdrs, **{"Range": "bytes=0-0"}),
                             stream=True, timeout=20)
 
@@ -2661,7 +2698,7 @@ class DownloadManagerApp:
             return None
         wanted = urllib.parse.unquote(url.split("?")[0].rstrip("/").split("/")[-1]).lower()
         cands = re.findall(r'href=["\']([^"\']+)["\']', html, re.I)
-        best, best_score = None, 0
+        best, best_score, ties = None, 0, 0
         for href in cands:
             href = href.strip()
             low = href.lower()
@@ -2673,6 +2710,16 @@ class DownloadManagerApp:
             path = urllib.parse.urlparse(full).path.lower()
             if path.endswith((".html", ".htm", ".css", ".js")):
                 continue
+            name_only = urllib.parse.unquote(path.rstrip("/").split("/")[-1]).lower()
+            # أيقونات ولوغوهات الصفحة مش ملفات تحميل — كانت بتخلي البرنامج
+            # ينزّل fluidicon.png من صفحة GitHub بدل ما يقول إنها صفحة ويب
+            if re.search(r"(favicon|fluidicon|apple-touch-icon|sprite|logo|avatar|"
+                         r"placeholder|icon-\d)", name_only) or path.startswith("/assets/"):
+                continue
+            if path.endswith((".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")) \
+                    and not re.search(r"\.(mp4|mkv|zip|rar|pdf|exe|iso)$",
+                                      urllib.parse.unquote(url).lower()):
+                continue
             score = 0
             if path.endswith(self.DIRECT_EXTS):
                 score += 4
@@ -2682,8 +2729,14 @@ class DownloadManagerApp:
             if wanted and name == wanted:
                 score += 2
             if score > best_score:
-                best, best_score = full, score
-        return best if best_score >= 4 else None
+                best, best_score, ties = full, score, 1
+            elif score == best_score and score >= 4:
+                ties += 1
+        # صفحة فيها أكتر من ملف بنفس القوة = مش واضح إيه المطلوب، فالأمان
+        # إننا نرفض ونقول للمستخدم يفتح اللينك بنفسه بدل ما ننزّل الغلط.
+        if best and best_score >= 4 and ties == 1:
+            return best
+        return None
 
     def _download_direct_file(self, job, num_threads=None):
         """تحميل ملف مباشر: أجزاء متوازية + ملف .part + تسجيل مكان كل جزء،
@@ -2693,6 +2746,8 @@ class DownloadManagerApp:
         url = job["url"]
         job["_conn_note"] = ""
         hdrs = dict(job.get("headers") or {})
+        hdrs.setdefault("User-Agent", BROWSER_UA)
+        hdrs.setdefault("Accept", "*/*")
         head = self._head_or_probe(url, hdrs)
         total = int(head.headers.get("content-length") or 0)
         ranges = (head.headers.get("accept-ranges") or "").lower()
@@ -2708,7 +2763,9 @@ class DownloadManagerApp:
             except Exception:
                 pass
         ctype = (head.headers.get("content-type") or "").lower()
-        if "text/html" in ctype and self._looks_binary(filename):
+        # أي رد HTML هو صفحة ويب، حتى لو اللينك مفيهوش امتداد (ويكيبيديا مثلًا
+        # كانت بتتحمّل كملف wikipedia.bin). الاستثناء الوحيد: ملف .html صريح.
+        if "text/html" in ctype and not filename.lower().endswith((".html", ".htm")):
             hops = int(job.get("_resolve_hops") or 0)
             if hops < 3:
                 real = self._resolve_from_html(url, hdrs)
@@ -2770,6 +2827,11 @@ class DownloadManagerApp:
                     self._throttle(window, len(data), self._speed_limit)
         finally:
             resp.close()
+        # بعض السيرفرات بتعلن حجم أصغر من الملف الحقيقي (raw.githubusercontent
+        # مثلًا بيقول 2063 والملف 4777). لو وصل أكتر من المعلن، يبقى الملف كامل
+        # والحجم المعلن هو الغلط — نصدّق اللي وصل. النقص الحقيقي لسه بيفشل.
+        if total and done > total:
+            total = done
         self._finish_part_file(job, filepath, part_path, part_path + ".json", total)
 
     def _adaptive_state(self, total, nparts):

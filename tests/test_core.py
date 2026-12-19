@@ -620,3 +620,181 @@ class TestLanguageSwitch(unittest.TestCase):
             self.assertEqual(a._job_status_text(a.jobs[0]), "Downloading 5%")
         finally:
             app._LANG = old_lang
+
+
+class _FakeApp:
+    """نسخة بسيطة من البرنامج للاختبار من غير واجهة (مش محتاجين Tk)."""
+
+    def __init__(self, save_path, parts=4, speed_limit=0):
+        self.save_path = save_path
+        self._sort_on = True
+        self._speed_limit = speed_limit
+        self._parts_value = parts
+        self._preferred_browser = None
+        self._merging = False
+        self._log = []
+
+    PARTS_CHOICES = app.DownloadManagerApp.PARTS_CHOICES
+    DIRECT_EXTS = app.DownloadManagerApp.DIRECT_EXTS
+    _parts_count = app.DownloadManagerApp._parts_count
+    _safe_filename = app.DownloadManagerApp._safe_filename
+    _set_job_status = lambda self, job, text: job.__setitem__("status_text", text)
+    _log_error = lambda self, m: self._log.append(str(m))
+    _set_job_progress = lambda self, job, text, pct: (job.__setitem__("status_text", text),
+                                                     job.__setitem__("progress", pct))
+    _report_progress = lambda self, job, done, total, prefix="": None
+    _throttle = lambda self, *a, **k: None
+    _merge_status_loop = lambda self, job: None
+    _head_or_probe = app.DownloadManagerApp._head_or_probe
+    _direct_filename = app.DownloadManagerApp._direct_filename
+    _junk_name = app.DownloadManagerApp._junk_name
+    _looks_binary = app.DownloadManagerApp._looks_binary
+    _resolve_from_html = app.DownloadManagerApp._resolve_from_html
+    _move_to_category = app.DownloadManagerApp._move_to_category
+    _finish_part_file = app.DownloadManagerApp._finish_part_file
+    _download_single_part = app.DownloadManagerApp._download_single_part
+    _download_multi_part = app.DownloadManagerApp._download_multi_part
+    _download_direct_file = app.DownloadManagerApp._download_direct_file
+
+
+def _new_job(url):
+    import threading
+    return {"url": url, "headers": {}, "pause_event": threading.Event(),
+            "progress": 0.0, "status_text": "", "removed": False,
+            "attempts": 0, "title": "", "speed": 0.0, "_conn_note": ""}
+
+
+class TestDirectDownloadRules(unittest.TestCase):
+    """قواعد اتأكدت من تجربة حقيقية على لينكس (3.12.1)."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="miniidm-test-")
+        self.fake = _FakeApp(self.tmp)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _serve(self, body, ctype="application/octet-stream", fake_len=None,
+               ranges=False, path_filter=None):
+        """سيرفر محلي صغير بيرجّع الرد اللي عايزينه."""
+        import http.server, threading
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(fake_len if fake_len is not None else len(body)))
+                if ranges:
+                    self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                if rng and ranges:
+                    start = int(rng.split("=")[1].split("-")[0])
+                    chunk = body[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Range",
+                                     "bytes %d-%d/%d" % (start, len(body) - 1, len(body)))
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                if ranges:
+                    self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d/file.bin" % srv.server_address[1]
+
+    def test_server_lying_about_length_still_completes(self):
+        # raw.githubusercontent: HEAD بيعلن 2063 والملف الحقيقي أكبر — لازم يكتمل
+        body = b"x" * 5000
+        url = self._serve(body, fake_len=2063)
+        job = _new_job(url)
+        self.fake._download_direct_file(job)
+        import os
+        got = []
+        for root, _d, fs in os.walk(self.tmp):
+            for fn in fs:
+                got.append(os.path.join(root, fn))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(os.path.getsize(got[0]), 5000)
+
+    def test_truncated_download_still_fails(self):
+        # لو السيرفر قال 5000 وبعت أقل، لازم يفشل مش يعدّي
+        import http.server, threading
+        body = b"y" * 100
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "5000")
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "5000")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        job = _new_job("http://127.0.0.1:%d/file.bin" % srv.server_address[1])
+        with self.assertRaises(Exception):
+            self.fake._download_direct_file(job)
+
+    def test_html_page_without_extension_is_refused(self):
+        # ويكيبيديا: /wiki/مصر بيرجّع HTML من غير امتداد — كان بيتحمل كـ .bin
+        url = self._serve("<html><body>article</body></html>", ctype="text/html")
+        job = _new_job(url.replace("/file.bin", "/wiki/page"))
+        with self.assertRaises(RuntimeError) as ctx:
+            self.fake._download_direct_file(job)
+        self.assertIn("صفحة ويب", str(ctx.exception))
+
+    def test_resolve_from_html_skips_icons(self):
+        from unittest import mock
+        html = '<html><head><link href="/assets/fluidicon.png"></head><body>no files</body></html>'
+        r = mock.Mock()
+        r.text = html
+        r.url = "https://example.com/page"
+        with mock.patch.object(app.requests, "get", return_value=r):
+            self.assertIsNone(self.fake._resolve_from_html("https://example.com/page"))
+
+    def test_resolve_from_html_refuses_ambiguous_pages(self):
+        from unittest import mock
+        html = ('<a href="/a/movie1.mp4">1</a><a href="/b/movie2.mp4">2</a>')
+        r = mock.Mock()
+        r.text = html
+        r.url = "https://example.com/page"
+        with mock.patch.object(app.requests, "get", return_value=r):
+            self.assertIsNone(self.fake._resolve_from_html("https://example.com/page"))
+
+    def test_resolve_from_html_picks_the_only_file(self):
+        from unittest import mock
+        html = '<a href="/assets/logo.png">x</a><a href="/files/movie.mp4">download</a>'
+        r = mock.Mock()
+        r.text = html
+        r.url = "https://example.com/page"
+        with mock.patch.object(app.requests, "get", return_value=r):
+            got = self.fake._resolve_from_html("https://example.com/page")
+        self.assertEqual(got, "https://example.com/files/movie.mp4")
