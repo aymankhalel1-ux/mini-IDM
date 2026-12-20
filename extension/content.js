@@ -107,45 +107,143 @@
   let checkTimer = null;
   const pointer = { x: -1, y: -1, inWindow: false };
 
+  // حجم الزرار (أصغر من الأول) والهامش عن حواف الشاشة
+  const BTN_SIZE = 46;
+  const BTN_MARGIN = 8;
+  // إزاحة الزرار عن مكانه الافتراضي (فوق الفيديو) — المستخدم بيسحبه في مكانه
+  let dragOffset = { dx: 0, dy: 0 };
+
+  function _storage() {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        return chrome.storage.local;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function loadDragOffset() {
+    const st = _storage();
+    if (!st) return;
+    try {
+      st.get(["floatOffset"], (v) => {
+        const o = v && v.floatOffset;
+        if (o && typeof o.dx === "number" && typeof o.dy === "number") {
+          dragOffset = { dx: o.dx, dy: o.dy };
+        }
+      });
+    } catch (e) {}
+  }
+
+  function saveDragOffset() {
+    const st = _storage();
+    if (!st) return;
+    try { st.set({ floatOffset: dragOffset }); } catch (e) {}
+  }
+
+  function clampToScreen(v, max) {
+    return Math.min(Math.max(BTN_MARGIN, v), Math.max(BTN_MARGIN, max));
+  }
+
   function ensureFloatBtn() {
     if (floatBtn) return floatBtn;
     floatBtn = document.createElement("button");
     floatBtn._miniIdmOwn = true;   // زرارنا إحنا — الفحص بيتخطاه
     floatBtn.setAttribute("aria-label", "تحميل بـ Mini IDM");
     floatBtn.innerHTML =
-      '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">'
+      '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">'
       + '<path d="M12 3v11" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>'
       + '<path d="M7 10.4 L12 15.4 L17 10.4" stroke="#fff" stroke-width="2.6"'
       + ' stroke-linecap="round" stroke-linejoin="round"/>'
       + '<path d="M5 20h14" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>'
       + '</svg><span class="mini-idm-label">تحميل بـ Mini IDM</span>';
-    // دايرة واضحة وهي واقفة، وبتتوسّع لكبسولة بالكلام لما الماوس يقرب منها
+    // دايرة واضحة وهي واقفة، وبتتوسّع لكبسولة بالكلام لما الماوس يقرب منها.
+    // ممكن تتسحب بالماوس أو بالإصبع، ومكانها بيتحفظ.
     floatBtn.style.cssText = "position:fixed;z-index:2147483647;display:none;"
-      + "align-items:center;justify-content:center;gap:9px;width:56px;height:56px;"
+      + "align-items:center;justify-content:center;gap:8px;width:" + BTN_SIZE + "px;"
+      + "height:" + BTN_SIZE + "px;"
       + "padding:0;overflow:hidden;background:linear-gradient(160deg,#2f8bff,#0b57d0);"
       + "color:#fff;border:2px solid rgba(255,255,255,0.9);border-radius:50%;cursor:pointer;"
-      + "font:700 15px/1 sans-serif;direction:rtl;white-space:nowrap;"
-      + "box-shadow:0 6px 18px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.35);"
+      + "font:700 14px/1 sans-serif;direction:rtl;white-space:nowrap;touch-action:none;"
+      + "user-select:none;-webkit-user-select:none;"
+      + "box-shadow:0 5px 15px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.35);"
       + "transition:width .18s ease, border-radius .18s ease;";
     const label = floatBtn.querySelector(".mini-idm-label");
     label.style.cssText = "opacity:0;transition:opacity .16s ease;";
+
+    let dragging = false, dragMoved = false, dragStart = null, swallowClick = false;
+
     floatBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (swallowClick) { swallowClick = false; e.preventDefault(); return; }
       if (currentVideo) openInApp(pageVideoUrl(currentVideo));
     });
     floatBtn.addEventListener("mouseenter", () => {
+      if (dragging) return;
       clearTimeout(hideTimer);
-      floatBtn.style.width = "212px";
-      floatBtn.style.borderRadius = "28px";
+      floatBtn.style.width = "196px";
+      floatBtn.style.borderRadius = "23px";
       label.style.opacity = "1";
     });
     floatBtn.addEventListener("mouseleave", () => {
-      floatBtn.style.width = "56px";
+      if (dragging) return;
+      floatBtn.style.width = BTN_SIZE + "px";
       floatBtn.style.borderRadius = "50%";
       label.style.opacity = "0";
       scheduleHide();
     });
+
+    // سحب الزرار: بنفرّق بين الضغطة العادية (تحميل) والسحب (تغيير المكان)
+    floatBtn.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      clearTimeout(hideTimer);
+      dragging = true;
+      dragMoved = false;
+      const r = floatBtn.getBoundingClientRect();
+      dragStart = { x: e.clientX, y: e.clientY, top: r.top, left: r.left };
+      try { floatBtn.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+
+    floatBtn.addEventListener("pointermove", (e) => {
+      if (!dragging || !dragStart) return;
+      const dx = e.clientX - dragStart.x;
+      const dy = e.clientY - dragStart.y;
+      if (!dragMoved && Math.abs(dx) + Math.abs(dy) < 5) return;
+      dragMoved = true;
+      const left = clampToScreen(dragStart.left + dx, window.innerWidth - BTN_SIZE - BTN_MARGIN);
+      const top = clampToScreen(dragStart.top + dy, window.innerHeight - BTN_SIZE - BTN_MARGIN);
+      floatBtn.style.left = left + "px";
+      floatBtn.style.top = top + "px";
+      e.preventDefault();
+    });
+
+    const endDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      if (dragMoved) {
+        swallowClick = true;
+        setTimeout(() => { swallowClick = false; }, 500);
+        const r = floatBtn.getBoundingClientRect();
+        const vid = currentVideo ? visibleRect(currentVideo) : null;
+        if (vid) {
+          // بنحفظ الإزاحة عن المكان الافتراضي (فوق الفيديو) مش مكان مطلق،
+          // عشان الزرار يفضل مع الفيديو مهما اتحرك أو اتكبّر
+          dragOffset = {
+            dx: Math.round(r.left - Math.max(BTN_MARGIN, vid.left + BTN_MARGIN)),
+            dy: Math.round(r.top - Math.max(BTN_MARGIN, vid.top + BTN_MARGIN))
+          };
+          saveDragOffset();
+        }
+        try { floatBtn.releasePointerCapture(e.pointerId); } catch (err) {}
+      }
+      dragStart = null;
+      scheduleHide();
+    };
+    floatBtn.addEventListener("pointerup", endDrag);
+    floatBtn.addEventListener("pointercancel", endDrag);
+
     document.body.appendChild(floatBtn);
+    loadDragOffset();
     return floatBtn;
   }
 
@@ -169,8 +267,13 @@
   function showForVideo(video, r) {
     currentVideo = video;
     const btn = ensureFloatBtn();
-    btn.style.top = Math.max(8, r.top + 8) + "px";
-    btn.style.left = Math.max(8, r.left + 8) + "px";
+    // المكان الافتراضي فوق الفيديو + الإزاحة اللي المستخدم سحبها
+    const left = clampToScreen(Math.max(BTN_MARGIN, r.left + BTN_MARGIN) + dragOffset.dx,
+                               window.innerWidth - BTN_SIZE - BTN_MARGIN);
+    const top = clampToScreen(Math.max(BTN_MARGIN, r.top + BTN_MARGIN) + dragOffset.dy,
+                              window.innerHeight - BTN_SIZE - BTN_MARGIN);
+    btn.style.left = left + "px";
+    btn.style.top = top + "px";
     btn.style.display = "block";
     clearTimeout(hideTimer);
   }
