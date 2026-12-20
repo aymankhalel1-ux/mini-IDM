@@ -112,6 +112,10 @@
   const BTN_MARGIN = 8;
   // إزاحة الزرار عن مكانه الافتراضي (فوق الفيديو) — المستخدم بيسحبه في مكانه
   let dragOffset = { dx: 0, dy: 0 };
+  // لما يكون الزرار في إيد المستخدم (pointerdown) بنوقف متابعة الماوس،
+  // وإلا showForVideo بترجّعه لمكانه الافتراضي مع كل حركة ماوس — ده اللي
+  // كان مخلي الزرار "مايتحركش" وهو فعلاً بيتسحب.
+  let draggingActive = false;
 
   function _storage() {
     try {
@@ -198,6 +202,7 @@
       if (e.button !== undefined && e.button !== 0) return;
       clearTimeout(hideTimer);
       dragging = true;
+      draggingActive = true;
       dragMoved = false;
       const r = floatBtn.getBoundingClientRect();
       dragStart = { x: e.clientX, y: e.clientY, top: r.top, left: r.left };
@@ -220,6 +225,7 @@
     const endDrag = (e) => {
       if (!dragging) return;
       dragging = false;
+      draggingActive = false;
       if (dragMoved) {
         swallowClick = true;
         setTimeout(() => { swallowClick = false; }, 500);
@@ -237,7 +243,11 @@
         try { floatBtn.releasePointerCapture(e.pointerId); } catch (err) {}
       }
       dragStart = null;
-      scheduleHide();
+      // بعد ما نسيب الزرار نرجّعه يظهر في مكانه الجديد على طول (بدل ما نستنى
+      // حركة ماوس تانية، اللي مش بتحصل لو المستخدم سابه في ركن بعيد عن الفيديو)
+      const vr = currentVideo ? visibleRect(currentVideo) : null;
+      if (vr) showForVideo(currentVideo, vr);
+      else scheduleHide();
     };
     floatBtn.addEventListener("pointerup", endDrag);
     floatBtn.addEventListener("pointercancel", endDrag);
@@ -249,7 +259,9 @@
 
   function scheduleHide() {
     clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => { if (floatBtn) floatBtn.style.display = "none"; }, 400);
+    hideTimer = setTimeout(() => {
+      if (floatBtn && !draggingActive) floatBtn.style.display = "none";
+    }, 400);
   }
 
   // مستطيل الفيديو لو ظاهر فعلًا على الشاشة، وإلا null
@@ -266,6 +278,7 @@
 
   function showForVideo(video, r) {
     currentVideo = video;
+    if (draggingActive) return;   // الزرار في إيد المستخدم — مش وقته
     const btn = ensureFloatBtn();
     // المكان الافتراضي فوق الفيديو + الإزاحة اللي المستخدم سحبها
     const left = clampToScreen(Math.max(BTN_MARGIN, r.left + BTN_MARGIN) + dragOffset.dx,
@@ -281,6 +294,7 @@
   // فحص مكان الماوس: جوه مستطيل فيديو ظاهر = الزرار يظهر فوقه
   function checkPointer() {
     lastCheck = Date.now();
+    if (draggingActive) return;   // بنسحب الزرار دلوقتي
     if (!pointer.inWindow) return;
     let best = null;
     let bestRect = null;
@@ -296,7 +310,13 @@
       }
     });
     if (best) showForVideo(best, bestRect);
-    else scheduleHide();
+    else if (dragOffset.dx || dragOffset.dy) {
+      // المستخدم ظبّط مكان الزرار بنفسه، فمش منطقي يختفي كل ما الماوس يبعد
+      // عن الفيديو — نخفيه بس لو مفيش فيديو ظاهر خلاص.
+      if (!currentVideo || !visibleRect(currentVideo)) scheduleHide();
+    } else {
+      scheduleHide();
+    }
   }
 
   // الفحص بيتنادى بحد أقصى كل ١٠٠ مللي (throttle) عشان الصفحة تفضل سريعة
