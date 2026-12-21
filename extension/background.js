@@ -33,15 +33,20 @@
     return FILE_EXTS.some((ext) => clean.endsWith(ext));
   }
 
+  // زي IDM: بناخد أي تحميل المتصفح يبدأه، مش بس اللي امتداده معروف.
+  // egydead وغيره بينزّلوا من لينكات زي /download?id=123 من غير امتداد،
+  // والامتداد بيبان بعد ما التحميل يبدأ — الشرط القديم كان بيسيبها لكروم.
   function isDownloadItem(item) {
-    if (isBypassed(item.finalUrl || item.url || "")) return false;
-    if (!item || item.byExtensionId) return false; // تحميل بدأته إضافة تانية — سيبه
+    if (!item) return false;
     const url = item.finalUrl || item.url || "";
-    if (isFileUrl(url)) return true;
-    if (item.filename && isFileUrl("http://x/" + item.filename)) return true;
+    if (isBypassed(url)) return false;
+    if (item.byExtensionId) return false;      // تحميل بدأته إضافة تانية — سيبه
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return false;
+    // «حفظ الصفحة» مش تحميل ملف — نسيبه لكروم
     const mime = (item.mime || "").toLowerCase();
-    if (mime && BINARY_MIMES.some((m) => mime.startsWith(m))) return true;
-    return false;
+    const name = (item.filename || "").toLowerCase();
+    if (mime.startsWith("text/html") || /\.(html?|mht)$/.test(name)) return false;
+    return true;
   }
 
   async function appRunning() {
@@ -55,10 +60,10 @@
   }
 
   async function forwardToApp(url) {
-    // دايماً /open: البرنامج يتفتح قدامك والرابط يتحط في الخانة، وتدوس
-    // "بدء التحميل" بنفسك — زي اليوتيوب بالظبط (ملف مباشر أو فيديو).
+    // /add هو اللي بيقرر: ملف مباشر → يتحط في الطابور وينزل على طول (زي IDM)،
+    // وفيديو → البرنامج يفتح نافذته وتختار الجودة وتدوس بدء.
     try {
-      const res = await fetch(API + "/open?url=" + encodeURIComponent(url) +
+      const res = await fetch(API + "/add?url=" + encodeURIComponent(url) +
             "&ua=" + encodeURIComponent(navigator.userAgent));
       const data = await res.json();
       return !!data.ok;
