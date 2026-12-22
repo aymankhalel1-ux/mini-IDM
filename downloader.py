@@ -302,13 +302,53 @@ _AR_EN = {
 }
 
 
-def _t(text, **kw):
+# --- تشكيل العربي على لينكس/ماك ---
+# Tk على X11 مش بيعمل تشكيل ولا ترتيب للحروف العربية، بيرسم كل حرف لوحده
+# ومن الشمال لليمين، فالنص بيطلع مقطّع وبالعكس. على ويندوز Tk بيستخدم محرك
+# النصوص بتاع النظام فالموضوع سليم. بنشكّل النص بنفسنا قبل الرسم على غير ويندوز.
+_SHAPING_ACTIVE = False
+_reshape = None
+_bidi_display = None
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+def _enable_arabic_shaping():
+    """بتفعّل التشكيل لو إحنا على لينكس/ماك والمكتبتين متاحين. بترجع True/False."""
+    global _SHAPING_ACTIVE, _reshape, _bidi_display
+    if os.name == "nt":
+        return False
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except Exception:
+        return False
+    _reshape = arabic_reshaper.reshape
+    _bidi_display = get_display
+    _SHAPING_ACTIVE = True
+    return True
+
+
+def _shape_arabic(text):
+    """تشكيل + ترتيب بصري للنص العربي (لو التشكيل مفعّل وفيه عربي فعلًا)."""
+    if not _SHAPING_ACTIVE or not text or not _ARABIC_RE.search(text):
+        return text
+    try:
+        return _bidi_display(_reshape(text))
+    except Exception:
+        return text
+
+
+def _t(text, raw=False, **kw):
     """ترجمة نص واحد للغة الحالية.
 
     المفتاح هو النص العربي بالحرف، فلو النص مش في الجدول بيرجع زي ما هو.
-    لو اتبعتت قيم ({اسم}=قيمة) بتتحط في القالب بعد الترجمة."""
+    لو اتبعتت قيم ({اسم}=قيمة) بتتحط في القالب بعد الترجمة.
+    raw=True معناها النص ده مش بيروح للواجهة (بيروح للإضافة أو لملف) فما
+    يتشكّلش — التشكيل بيحوّل الحروف لشكلها البصري وبيفسد النص في JSON."""
     out = _AR_EN.get(text, text) if _LANG == "en" else text
-    return out.format(**kw) if kw else out
+    if kw:
+        out = out.format(**kw)
+    return out if raw else _shape_arabic(out)
 
 
 def _ltr():
@@ -773,12 +813,14 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 class DownloadManagerApp:
     def __init__(self, root):
         global _LANG
+        # تشكيل العربي لازم يتفعّل قبل أي نص في الواجهة (على لينكس/ماك بس)
+        _enable_arabic_shaping()
         self.root = root
         # اللغة قبل أي نص في الواجهة: بنقراها من ملف الحالة عشان العنوان
         # والقوايم والأزرار يتكتبوا باللغة الصح من أول مرة
         _LANG = _saved_language()
         # رقم الإصدار بره الترجمة عشان ما يحتاجش تعديل في الجدول كل مرة
-        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.14.0")
+        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.14.1")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -1411,7 +1453,7 @@ class DownloadManagerApp:
                 if parsed.path == "/ping":
                     # /ping مفتوح (الإضافة بتسأل لو البرنامج شغال) لكن بحد معدّل
                     if not app._rate_ok():
-                        self._send_json({"ok": False, "message": _t("طلبات كتير — استنى شوية وجرّب تاني")}, 429)
+                        self._send_json({"ok": False, "message": _t("طلبات كتير — استنى شوية وجرّب تاني", raw=True)}, 429)
                         return
                     self._send_json({"ok": True, "app": "Mini IDM",
                                      "user": app._instance_user})
@@ -1449,7 +1491,7 @@ class DownloadManagerApp:
                         (q.get("ua") or [""])[0])
                     self._send_json({"ok": ok, "message": msg})
                     return
-                self._send_json({"ok": False, "message": _t("مسار غير معروف")}, 404)
+                self._send_json({"ok": False, "message": _t("مسار غير معروف", raw=True)}, 404)
 
         # حلقة إدارة: كل مستخدم ويندوز عنده نسخته، بس المنفذ واحد على الجهاز.
         # فالجلسة اللي مش ظاهرة (مستخدم تاني عامل switch) بتسيب المنفذ،
@@ -1492,20 +1534,20 @@ class DownloadManagerApp:
         للبرنامج ونافذته تتجاب لقدام عشان المستخدم يختار الجودة ويدوس
         بدء التحميل — من غير تحميل أوتوماتيك."""
         if not url or not (url.startswith("http://") or url.startswith("https://")):
-            return False, _t("رابط غير صالح")
+            return False, _t("رابط غير صالح", raw=True)
         if self._url_is_internal(url):
             return False, _t("الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
-                             "لأسباب أمان")
+                             "لأسباب أمان", raw=True)
         with self._queue_lock:
             for job in self.jobs:
                 if (not job["removed"] and job["url"] == url
                         and job["status"] in ("waiting", "downloading", "paused", "retrying")):
-                    return False, _t("الرابط موجود في الطابور بالفعل")
+                    return False, _t("الرابط موجود في الطابور بالفعل", raw=True)
         hdrs = self._remember_headers(url, referer, ua)
         if self._looks_like_direct_file(url):
             self._new_job(url, headers=hdrs)
             self.update_status(_t("وصل رابط من المتصفح 🌐"))
-            return True, _t("تمت الإضافة إلى الطابور ✅")
+            return True, _t("تمت الإضافة إلى الطابور ✅", raw=True)
         # فيديو: الرابط بس يروح للبرنامج، ونافذته تتجاب لقدام
         return self._extension_open_url(url)
 
@@ -1514,18 +1556,18 @@ class DownloadManagerApp:
         ونافذة البرنامج تتجاب لقدام عشان المستخدم يختار الجودة ويدوس بدء التحميل.
         لو الرابط موجود في الطابور أصلاً بيرفضه عشان ما يتضافش مرتين."""
         if not url or not (url.startswith("http://") or url.startswith("https://")):
-            return False, _t("رابط غير صالح")
+            return False, _t("رابط غير صالح", raw=True)
         if self._url_is_internal(url):
             return False, _t("الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
-                             "لأسباب أمان")
+                             "لأسباب أمان", raw=True)
         with self._queue_lock:
             for job in self.jobs:
                 if (not job["removed"] and job["url"] == url
                         and job["status"] in ("waiting", "downloading", "paused", "retrying")):
-                    return False, _t("الرابط موجود في الطابور بالفعل")
+                    return False, _t("الرابط موجود في الطابور بالفعل", raw=True)
         self._remember_headers(url, referer, ua)
         self.root.after(0, lambda: self._open_url_in_app(url))
-        return True, _t("تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل")
+        return True, _t("تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل", raw=True)
 
     def _open_url_in_app(self, url):
         """(في خيط الواجهة) يحط الرابط في الخانة، يجيب النافذة لقدام،

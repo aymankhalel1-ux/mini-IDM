@@ -1107,3 +1107,38 @@ class TestSecurity(unittest.TestCase):
             self.assertNotIn(":", name)
             self.assertFalse(name.startswith("."))
         self.assertEqual(f("movie.mkv"), "movie.mkv")
+
+
+class TestArabicShaping(unittest.TestCase):
+    """لينكس: Tk مش بيشكّل العربي، فبنشكّله قبل الرسم (3.14.1)."""
+
+    def setUp(self):
+        self._old_active = app._SHAPING_ACTIVE
+        self._old_lang = app._LANG
+
+    def tearDown(self):
+        app._SHAPING_ACTIVE = self._old_active
+        app._LANG = self._old_lang
+
+    def test_latin_text_is_untouched(self):
+        app._SHAPING_ACTIVE = True
+        self.assertEqual(app._shape_arabic("Mini IDM 3.14"), "Mini IDM 3.14")
+        self.assertEqual(app._shape_arabic(""), "")
+
+    def test_arabic_is_shaped_when_active(self):
+        if not app._enable_arabic_shaping():
+            self.skipTest("arabic-reshaper/python-bidi مش متثبتين")
+        out = app._shape_arabic("صباح الخير")
+        self.assertNotEqual(out, "صباح الخير")       # اتحوّل لشكل بصري
+        self.assertEqual(len(out), len("صباح الخير"))  # نفس عدد الحروف
+        self.assertTrue(any("\uFE70" <= ch <= "\uFEFF" for ch in out),
+                        "المفروض يطلع حروف presentation forms")
+
+    def test_raw_strings_are_not_shaped(self):
+        if not app._enable_arabic_shaping():
+            self.skipTest("arabic-reshaper/python-bidi مش متثبتين")
+        app._LANG = "ar"
+        ui = app._t("رابط غير صالح")
+        wire = app._t("رابط غير صالح", raw=True)
+        self.assertNotEqual(ui, wire)                 # الواجهة متشكّلة
+        self.assertEqual(wire, "رابط غير صالح")        # JSON سليم
