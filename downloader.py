@@ -1,8 +1,10 @@
 import http.server
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -290,6 +292,10 @@ _AR_EN = {
         "Multi-connection download failed - retrying with a single connection",
     "الاتصال قطع — بحاول تاني ({n}/{total})...":
         "Connection dropped - retrying ({n}/{total})...",
+    "الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه لأسباب أمان":
+        "This link points to your local network - the app will not download from it "
+        "for security reasons",
+    "طلبات كتير — استنى شوية وجرّب تاني": "Too many requests - wait a moment and try again",
     "الرابط موجود في الطابور بالفعل": "This link is already in the queue",
     "تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل":
         "Link sent to the app - pick a quality and click Start download",
@@ -772,7 +778,7 @@ class DownloadManagerApp:
         # والقوايم والأزرار يتكتبوا باللغة الصح من أول مرة
         _LANG = _saved_language()
         # رقم الإصدار بره الترجمة عشان ما يحتاجش تعديل في الجدول كل مرة
-        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.13.0")
+        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.14.0")
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -803,6 +809,8 @@ class DownloadManagerApp:
 
         # مستمع محلي لإضافة المتصفح: بيستقبل روابط من الإضافة على نفس الجهاز بس
         self._extension_listener_on = False
+        self._rate_hits = []
+        self._rate_lock = threading.Lock()
         self._server = None
         threading.Thread(target=self._start_extension_listener, daemon=True).start()
 
@@ -1302,10 +1310,20 @@ class DownloadManagerApp:
             return True
 
     def _api_auth_ok(self, handler):
-        """من غير كود ربط خلاص (زي 3.9): الحماية الوحيدة إن الطلب جاي من إضافة
-        متصفح (أو من أداة محلية على نفس الجهاز من غير Origin). أي صفحة ويب
-        عادية بتبعت Origin بموقعها فبتترفض."""
+        """من غير كود ربط خلاص (زي 3.9): الطلب لازم ييجي من إضافة متصفح (أو من
+        أداة محلية على نفس الجهاز من غير Origin). أي صفحة ويب عادية بتبعت
+        Origin بموقعها فبتترفض.
+        + فحص Host: موقع بيعمل DNS rebinding بيوصل لـ 127.0.0.1 باسم دومين،
+          فبنرفض أي Host مش 127.0.0.1 أو localhost على المنفذ بتاعنا."""
         try:
+            if not self._rate_ok():
+                return False
+            host = (handler.headers.get("Host") or "").strip().lower()
+            if host:
+                allowed_hosts = ("127.0.0.1:%d" % self.EXTENSION_PORT,
+                                 "localhost:%d" % self.EXTENSION_PORT)
+                if host not in allowed_hosts:
+                    return False
             origin = (handler.headers.get("Origin") or "").strip()
             if origin and not (origin.startswith("chrome-extension://")
                                or origin.startswith("moz-extension://")):
@@ -1316,6 +1334,44 @@ class DownloadManagerApp:
             return site in ("", "none")
         except Exception:
             return False
+
+    @staticmethod
+    def _url_is_internal(url):
+        """هل الرابط بيروح لعنوان داخلي (localhost / 192.168 / 10 / 172.16 / link-local)؟
+        الطلبات الجاية من المتصفح بترفض العناوين دي، عشان مايتحولش البرنامج
+        لنفق يدخل بيه أي موقع على شبكة المستخدم الداخلية."""
+        try:
+            host = urllib.parse.urlparse(url).hostname or ""
+        except Exception:
+            return True
+        if not host:
+            return True
+        if host.lower() in ("localhost", "localhost.localdomain", "ip6-localhost"):
+            return True
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except Exception:
+            return False        # مش قادرين نحلّه — نسيب المحرّك يقول رأيه
+        for info in infos:
+            try:
+                ip = ipaddress.ip_address(info[4][0])
+            except Exception:
+                continue
+            if (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+                return True
+        return False
+
+    def _rate_ok(self):
+        """حد بسيط للطلبات: ما يزيدش عن 40 طلب في الدقيقة على السيرفر المحلي.
+        بيرجع False لو تجاوز، عشان أي إضافة أو سكربت بيلف في حلقة ما يغرقش البرنامج."""
+        now = time.time()
+        with self._rate_lock:
+            self._rate_hits = [t for t in self._rate_hits if now - t < 60]
+            if len(self._rate_hits) >= 40:
+                return False
+            self._rate_hits.append(now)
+            return True
 
     def _start_extension_listener(self):
         """سيرفر محلي صغير: الإضافة بتبعت رابط فيديو/ملف فيتضاف للطابور.
@@ -1353,6 +1409,10 @@ class DownloadManagerApp:
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/ping":
+                    # /ping مفتوح (الإضافة بتسأل لو البرنامج شغال) لكن بحد معدّل
+                    if not app._rate_ok():
+                        self._send_json({"ok": False, "message": _t("طلبات كتير — استنى شوية وجرّب تاني")}, 429)
+                        return
                     self._send_json({"ok": True, "app": "Mini IDM",
                                      "user": app._instance_user})
                     return
@@ -1433,6 +1493,9 @@ class DownloadManagerApp:
         بدء التحميل — من غير تحميل أوتوماتيك."""
         if not url or not (url.startswith("http://") or url.startswith("https://")):
             return False, _t("رابط غير صالح")
+        if self._url_is_internal(url):
+            return False, _t("الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
+                             "لأسباب أمان")
         with self._queue_lock:
             for job in self.jobs:
                 if (not job["removed"] and job["url"] == url
@@ -1452,6 +1515,9 @@ class DownloadManagerApp:
         لو الرابط موجود في الطابور أصلاً بيرفضه عشان ما يتضافش مرتين."""
         if not url or not (url.startswith("http://") or url.startswith("https://")):
             return False, _t("رابط غير صالح")
+        if self._url_is_internal(url):
+            return False, _t("الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
+                             "لأسباب أمان")
         with self._queue_lock:
             for job in self.jobs:
                 if (not job["removed"] and job["url"] == url

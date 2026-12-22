@@ -113,7 +113,12 @@ class TestApiAuth(unittest.TestCase):
             self.headers = headers
 
     def setUp(self):
-        self.fake = type("F", (), {"_api_auth_ok": app.DownloadManagerApp._api_auth_ok})()
+        # النسخة دي بتفحص منطق الـ Origin بس، فبنستغنى عن فحص المعدّل والمنفذ
+        self.fake = type("F", (), {
+            "_api_auth_ok": app.DownloadManagerApp._api_auth_ok,
+            "_rate_ok": lambda self: True,
+            "EXTENSION_PORT": app.DownloadManagerApp.EXTENSION_PORT,
+        })()
 
     def check(self, path, headers):
         return self.fake._api_auth_ok(self.Handler(path, headers))
@@ -626,7 +631,11 @@ class _FakeApp:
     """نسخة بسيطة من البرنامج للاختبار من غير واجهة (مش محتاجين Tk)."""
 
     def __init__(self, save_path, parts=4, speed_limit=0):
+        import threading
         self.save_path = save_path
+        self._rate_hits = []
+        self._rate_lock = threading.Lock()
+        self.jobs = []
         self._sort_on = True
         self._speed_limit = speed_limit
         self._parts_value = parts
@@ -634,10 +643,12 @@ class _FakeApp:
         self._merging = False
         self._log = []
 
+    EXTENSION_PORT = app.DownloadManagerApp.EXTENSION_PORT
     PARTS_CHOICES = app.DownloadManagerApp.PARTS_CHOICES
     DIRECT_EXTS = app.DownloadManagerApp.DIRECT_EXTS
     _parts_count = app.DownloadManagerApp._parts_count
     _safe_filename = app.DownloadManagerApp._safe_filename
+    _url_is_internal = staticmethod(app.DownloadManagerApp._url_is_internal)
     _set_job_status = lambda self, job, text, **kw: job.__setitem__("status_text", text)
 
     def __getattr__(self, name):
@@ -1024,3 +1035,75 @@ class TestResilience(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             self.fake._download_direct_file(job)
         self.assertIn("Cloudflare", str(ctx.exception))
+
+
+class _FakeHandler:
+    """بديل لمعالج HTTP: الهيدرز بس اللي يهمنا في فحص الأمان."""
+
+    def __init__(self, headers):
+        self.headers = headers
+
+
+class TestSecurity(unittest.TestCase):
+    """تأمين السيرفر المحلي: Host، الشبكة الداخلية، حد المعدّل، أسماء الملفات."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="miniidm-sec-")
+        self.fake = _FakeApp(self.tmp)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_host_header_must_be_local(self):
+        ok = self.fake._api_auth_ok
+        self.assertTrue(ok(_FakeHandler({"Host": "127.0.0.1:8765",
+                                         "Origin": "chrome-extension://abcdefghijklmnop"})))
+        self.assertTrue(ok(_FakeHandler({"Host": "localhost:8765",
+                                         "Origin": "chrome-extension://abcdefghijklmnop"})))
+        # DNS rebinding: دومين بيوجّه لـ 127.0.0.1
+        self.assertFalse(ok(_FakeHandler({"Host": "evil.example:8765",
+                                          "Origin": "chrome-extension://abcdefghijklmnop"})))
+
+    def test_web_page_origin_is_rejected(self):
+        ok = self.fake._api_auth_ok
+        self.assertFalse(ok(_FakeHandler({"Host": "127.0.0.1:8765",
+                                          "Origin": "https://evil.example"})))
+        self.assertFalse(ok(_FakeHandler({"Host": "127.0.0.1:8765",
+                                          "Sec-Fetch-Site": "cross-site"})))
+        self.assertFalse(ok(_FakeHandler({"Host": "127.0.0.1:8765",
+                                          "Origin": "null"})))
+
+    def test_internal_network_urls_are_refused(self):
+        for u in ("http://127.0.0.1:8080/x", "http://localhost/x",
+                  "http://192.168.1.1/x", "http://10.1.2.3/x",
+                  "http://172.16.5.5/x", "http://169.254.169.254/latest/meta-data",
+                  "http://[::1]/x"):
+            self.assertTrue(self.fake._url_is_internal(u), u)
+        for u in ("http://93.184.216.34/x", "https://example.com/movie.mp4"):
+            self.assertFalse(self.fake._url_is_internal(u), u)
+
+    def test_extension_add_refuses_internal_url(self):
+        self.fake.jobs = []
+        import threading
+        self.fake._queue_lock = threading.Lock()
+        ok, msg = self.fake._extension_add_url("http://192.168.1.1/admin")
+        self.assertFalse(ok)
+        self.assertIn("الشبكة الداخلية", msg)
+
+    def test_rate_limit_caps_requests(self):
+        allowed = [self.fake._rate_ok() for _ in range(45)]
+        self.assertEqual(sum(1 for a in allowed if a), 40)
+        self.assertFalse(allowed[-1])
+
+    def test_filename_cannot_escape_download_folder(self):
+        f = self.fake._safe_filename
+        for bad in ("../../etc/passwd", "..\\..\\windows\\system32\\x.dll",
+                    "/etc/passwd", "C:\\Windows\\x.exe", "..", "  ..  "):
+            name = f(bad)
+            self.assertNotIn("/", name)
+            self.assertNotIn("\\", name)
+            self.assertNotIn(":", name)
+            self.assertFalse(name.startswith("."))
+        self.assertEqual(f("movie.mkv"), "movie.mkv")
