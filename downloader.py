@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -17,7 +18,53 @@ import urllib.request
 from tkinter import ttk, filedialog, messagebox
 from concurrent.futures import ThreadPoolExecutor
 import requests
-import yt_dlp
+
+# ===== yt-dlp: نسخة قابلة للتحديث في مكانها =====
+# yt-dlp بيتحدّث كل شوية (يوتيوب بيتغيّر)، والنسخة اللي جوه الـexe مش بتتغير.
+# فبنحتفظ بنسخة محدّثة في مجلد المستخدم، ولو موجودة بنحمّلها قبل النسخة المضمّنة.
+# ده بيشتغل في وضع المصدر وفي الـexe (PyInstaller) لأننا بنسجّل الموديول في
+# sys.modules قبل الاستيراد العادي.
+
+
+def _ytdlp_update_dir():
+    """مجلد نسخة yt-dlp المحدّثة (جواه مجلد yt_dlp)."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"),
+                                                          ".local", "share")
+    return os.path.join(base, "MiniIDM", "ytdlp")
+
+
+def _ytdlp_package_dir():
+    return os.path.join(_ytdlp_update_dir(), "yt_dlp")
+
+
+def _load_updated_ytdlp():
+    """بيحمّل النسخة المحدّثة لو موجودة. بيرجع None لو مفيش أو لو بايظة."""
+    pkg = _ytdlp_package_dir()
+    init = os.path.join(pkg, "__init__.py")
+    if not os.path.isfile(init):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "yt_dlp", init, submodule_search_locations=[pkg])
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["yt_dlp"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("yt_dlp", None)
+            return None
+        return mod
+    except Exception:
+        sys.modules.pop("yt_dlp", None)
+        return None
+
+
+yt_dlp = _load_updated_ytdlp()
+if yt_dlp is None:
+    import yt_dlp
 
 # curl_cffi اختياري: بيدّي بصمة TLS/HTTP2 بتاعة متصفح حقيقي، فبيفتح مواقع
 # بتحمي نفسها بفحص بصمة (Cloudflare وغيره) وبتضرب 403 لـ requests العادي.
@@ -34,6 +81,259 @@ if _cffi_requests is not None:
         NETWORK_ERRORS = NETWORK_ERRORS + (_cffi_requests.exceptions.RequestException,)
     except Exception:
         pass
+
+
+# ================= تحديث yt-dlp =================
+YTDLP_PYPI_JSON = "https://pypi.org/pypi/yt-dlp/json"
+YTDLP_GH_LATEST = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+YTDLP_CHECK_INTERVAL = 12 * 3600     # نفحص مرتين في اليوم بالكتير
+YTDLP_IDLE_WAIT = 900                # نستنى التحميل الحالي يخلص (15 دقيقة)
+
+
+def _version_tuple(text):
+    """'2026.10.21' → (2026, 10, 21) عشان نقدر نقارن."""
+    try:
+        parts = re.findall(r"\d+", str(text or ""))
+        return tuple(int(p) for p in parts[:4]) or (0,)
+    except Exception:
+        return (0,)
+
+
+def _ytdlp_current_version():
+    """إصدار yt-dlp الشغال دلوقتي (المحدّث لو موجود، وإلا المضمّن)."""
+    for getter in (lambda: yt_dlp.version.__version__,
+                   lambda: yt_dlp.__version__,
+                   lambda: getattr(yt_dlp, "version_info", None) and
+                   ".".join(str(x) for x in yt_dlp.version_info)):
+        try:
+            value = getter()
+            if value:
+                return str(value)
+        except Exception:
+            continue
+    return ""
+
+
+def _needs_update(current, latest):
+    """هل في إصدار أحدث من اللي شغال؟"""
+    latest_t = _version_tuple(latest)
+    if latest_t == (0,):
+        return False
+    return latest_t > _version_tuple(current)
+
+
+def _python_satisfies(requires_python):
+    """هل نسخة بايثون الحالية بتحقق شرط الـwheel؟ (شرط ناقص أو غريب = نسمح)."""
+    spec = str(requires_python or "").strip()
+    if not spec:
+        return True
+    try:
+        current = tuple(int(x) for x in sys.version_info[:3])
+    except Exception:
+        return True
+    for clause in spec.split(","):
+        clause = clause.strip()
+        m = re.match(r"(>=|<=|==|!=|>|<|~=)\s*(\d+(?:\.\d+)*)", clause)
+        if not m:
+            continue
+        op, raw = m.group(1), m.group(2)
+        want = tuple(int(x) for x in raw.split("."))
+        cur = current[:len(want)]
+        try:
+            if op == ">=" and not cur >= want:
+                return False
+            if op == ">" and not cur > want:
+                return False
+            if op == "<=" and not cur <= want:
+                return False
+            if op == "<" and not cur < want:
+                return False
+            if op == "==" and not cur == want:
+                return False
+            if op == "!=" and cur == want:
+                return False
+            if op == "~=" and not (cur >= want and current[:len(want) - 1] == want[:len(want) - 1]):
+                return False
+        except TypeError:
+            continue
+    return True
+
+
+def _ytdlp_package_imports(pkg_dir):
+    """يتأكد إن النسخة الجديدة بتتحمّل فعلًا قبل ما نحلّها محل القديمة.
+    في الوضع المجمّد (exe) بنتخطاه لأن sys.executable هو البرنامج نفسه."""
+    init = os.path.join(pkg_dir, "__init__.py")
+    if not os.path.isfile(init):
+        return False
+    if getattr(sys, "frozen", False):
+        return True         # مش قادرين نجرّب في عملية منفصلة جوه الـexe
+    code = (
+        "import importlib.util,sys;"
+        "spec=importlib.util.spec_from_file_location('yt_dlp', %r, "
+        "submodule_search_locations=[%r]);"
+        "m=importlib.util.module_from_spec(spec);"
+        "sys.modules['yt_dlp']=m;"
+        "spec.loader.exec_module(m)"
+    ) % (init, pkg_dir)
+    try:
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                           timeout=90)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _ytdlp_release_info(timeout=20, http=None):
+    """أحدث إصدار من PyPI (وبعده GitHub لو PyPI فشل).
+    بيرجع {"version": ..., "wheel_url": ..., "source": ...} أو {} لو الشبكة مش متاحة."""
+    getter = http or (lambda url: requests.get(
+        url, timeout=timeout,
+        headers={"User-Agent": NEUTRAL_UA, "Accept": "application/json"}))
+    try:
+        data = json.loads(getter(YTDLP_PYPI_JSON).content.decode("utf-8", "replace"))
+        version = str((data.get("info") or {}).get("version") or "").strip()
+        wheel = ""
+        for item in (data.get("urls") or []):
+            name = str(item.get("filename") or "")
+            if name.endswith("py3-none-any.whl"):
+                wheel = str(item.get("url") or "")
+                break
+        if version:
+            return {"version": version, "wheel_url": wheel, "source": "pypi",
+                    "requires_python": str((data.get("info") or {}).get("requires_python") or "")}
+    except Exception:
+        pass
+    try:
+        data = json.loads(getter(YTDLP_GH_LATEST).content.decode("utf-8", "replace"))
+        tag = str(data.get("tag_name") or "").strip().lstrip("v")
+        wheel = ""
+        for asset in (data.get("assets") or []):
+            name = str(asset.get("name") or "")
+            if name.endswith(".whl") and "py3-none-any" in name:
+                wheel = str(asset.get("browser_download_url") or "")
+                break
+        if tag:
+            return {"version": tag, "wheel_url": wheel, "source": "github"}
+    except Exception:
+        pass
+    return {}
+
+
+def _download_ytdlp_wheel(url, dest_path, timeout=60, http=None):
+    """ينزّل ملف الـwheel. بيرجع (True, "") أو (False, كود سبب)."""
+    if not url:
+        return False, "nolink"
+    getter = http or (lambda u: requests.get(
+        u, stream=True, timeout=timeout, headers={"User-Agent": NEUTRAL_UA}))
+    resp = None
+    try:
+        resp = getter(url)
+        try:
+            code = int(getattr(resp, "status_code", 200) or 200)
+        except (TypeError, ValueError):
+            code = 200
+        if code >= 400:
+            return False, "http"
+        with open(dest_path, "wb") as f:
+            chunks = getattr(resp, "iter_content", None)
+            if callable(chunks):
+                for chunk in chunks(chunk_size=262144):
+                    if chunk:
+                        f.write(chunk)
+            else:
+                f.write(resp.content or b"")
+        return True, ""
+    except Exception:
+        return False, "network"
+    finally:
+        try:
+            if resp is not None:
+                resp.close()
+        except Exception:
+            pass
+
+
+def _install_ytdlp_wheel(wheel_path, target_dir):
+    """يفكّ مجلد yt_dlp من الـwheel ويحطه في target_dir بشكل ذرّي.
+    بيرجع (True, "") أو (False, كود سبب): corrupt / nopkg / permission / copy."""
+    import zipfile
+    tmp_root = tempfile.mkdtemp(prefix="miniidm-ytdlp-")
+    try:
+        try:
+            with zipfile.ZipFile(wheel_path) as z:
+                root = os.path.abspath(tmp_root)
+                for info in z.infolist():
+                    name = info.filename.replace("\\", "/")
+                    if not name.startswith("yt_dlp/"):
+                        continue        # ملفات الـwheel التانية (dist-info) مش محتاجينها
+                    target = os.path.abspath(os.path.join(tmp_root, name))
+                    if not target.startswith(root + os.sep):
+                        continue        # zip slip: مسار بيخرج برّه المجلد
+                    if name.endswith("/"):
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with z.open(info) as src, open(target, "wb") as out:
+                        shutil.copyfileobj(src, out)
+        except Exception:
+            return False, "corrupt"
+        pkg_src = os.path.join(tmp_root, "yt_dlp")
+        if not os.path.isfile(os.path.join(pkg_src, "__init__.py")):
+            return False, "nopkg"
+        # النسخة الجديدة لازم تتحمّل فعلًا، وإلا منحلّهاش محل الشغالة
+        if not _ytdlp_package_imports(pkg_src):
+            return False, "incompatible"
+        # إذن الكتابة؟
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            probe = os.path.join(target_dir, ".write-test")
+            with open(probe, "w") as f:
+                f.write("x")
+            os.remove(probe)
+        except Exception:
+            return False, "permission"
+        dest = os.path.join(target_dir, "yt_dlp")
+        backup = dest + ".old"
+        try:
+            if os.path.isdir(backup):
+                shutil.rmtree(backup, ignore_errors=True)
+            if os.path.isdir(dest):
+                os.rename(dest, backup)
+            shutil.copytree(pkg_src, dest)
+            shutil.rmtree(backup, ignore_errors=True)
+            return True, ""
+        except Exception:
+            # فشل النقل: نرجّع النسخة القديمة بدل ما نسيب البرنامج من غير yt_dlp
+            try:
+                if os.path.isdir(backup) and not os.path.isdir(dest):
+                    os.rename(backup, dest)
+            except Exception:
+                pass
+            return False, "copy"
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def _write_ytdlp_marker(version):
+    """علامة بالإصدار اللي اتركّب (بيتقرا في الواجهة عشان نقول للمستخدم)."""
+    try:
+        os.makedirs(_ytdlp_update_dir(), exist_ok=True)
+        with open(os.path.join(_ytdlp_update_dir(), "installed.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"version": str(version), "at": int(time.time())}, f)
+        return True
+    except Exception:
+        return False
+
+
+def _read_ytdlp_marker():
+    try:
+        with open(os.path.join(_ytdlp_update_dir(), "installed.json"),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 # ================= اللغة: عربي / إنجليزي =================
@@ -156,6 +456,7 @@ _AR_EN = {
 
     # --- حالات المهام في القايمة ---
     "في الانتظار": "Waiting",
+    "في الانتظار (من آخر مرة)": "Waiting (restored from last session)",
     "جاري التحميل...": "Downloading...",
     "اكتمل ✅": "Finished ✅",
     "اكتمل: {title}": "Finished: {title}",
@@ -322,6 +623,31 @@ _AR_EN = {
     "تم مسح الربط. أول طلب جديد من إضافة المتصفح هيربط من جديد.":
         "Binding cleared. The next request from the browser extension will pair again.",
     "إعادة ضبط الربط (المتصفح)": "Reset browser binding",
+    # --- تحديث yt-dlp ---
+    "تحديث yt-dlp الآن": "Update yt-dlp now",
+    "التحديث محتاج إذن كتابة في مجلد البرنامج — نزّل النسخة الجديدة يدويًا أو شغّل البرنامج كمسؤول":
+        "The update needs write permission in the app folder - download the new "
+        "version manually or run the app as administrator",
+    "ملف التحديث تالف": "The update file is corrupt",
+    "ملف التحديث مش فيه yt_dlp": "The update file does not contain yt_dlp",
+    "تعذر تركيب التحديث": "Could not install the update",
+    "تعذر تنزيل التحديث — اتأكد من الإنترنت":
+        "Could not download the update - check your connection",
+    "السيرفر رفض تنزيل التحديث": "The server refused to send the update",
+    "مفيش لينك تحديث متاح": "No update link is available",
+    "الإصدار الجديد من yt-dlp مش بيشتغل على نسخة بايثون دي":
+        "The new yt-dlp version does not run on this Python version",
+    "الإصدار الجديد من yt-dlp محتاج نسخة بايثون أحدث":
+        "The new yt-dlp version needs a newer Python",
+    "تعذر تحديث yt-dlp": "Could not update yt-dlp",
+    "جاري تحديث yt-dlp...": "Updating yt-dlp...",
+    "yt-dlp اتحدّث لـ {version} — هيتفعّل بعد إعادة تشغيل البرنامج":
+        "yt-dlp updated to {version} - it takes effect after you restart the app",
+    "تعذر تحديث yt-dlp: {why}": "Could not update yt-dlp: {why}",
+    "yt-dlp محتاج يتحدّث عشان يوتيوب يفضل شغال، ومجلد البرنامج مش بيسمح بالكتابة. شغّل البرنامج كمسؤول مرة واحدة، أو استخدم الملف ← تحديث yt-dlp الآن بعد ما تظبط الإذن.":
+        "yt-dlp needs to update to keep YouTube working, but the app folder is not "
+        "writable. Run the app as administrator once, or use File > Update yt-dlp "
+        "now after fixing the permission.",
     "الرابط موجود في الطابور بالفعل": "This link is already in the queue",
     "تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل":
         "Link sent to the app - pick a quality and click Start download",
@@ -408,12 +734,27 @@ def _load_state_file(path=None):
 
 
 def _save_state_file(state, path=None):
-    """يكتب ملف الحالة كامل. بيرجع True لو اتحفظ، وFalse من غير ما يوقف البرنامج."""
+    """يكتب ملف الحالة كامل. بيرجع True لو اتحفظ، وFalse من غير ما يوقف البرنامج.
+
+    الكتابة بقت ذرّية (ملف مؤقت ثم os.replace): قبل كده كان بيكتب فوق الملف
+    مباشرة، فأي انقطاع في النص كان بيفسد الإعدادات والطابور مع بعض."""
+    target = path or _state_file()
+    tmp = target + ".tmp"
     try:
-        with open(path or _state_file(), "w", encoding="utf-8") as f:
-            json.dump(state, f)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, target)
         return True
     except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return False
 
 
@@ -867,6 +1208,13 @@ PENALTY_BASE = 2         # ثواني
 PENALTY_MAX = 60
 TOKEN_HEADER = "X-MiniIDM-Token"
 
+# ===== حفظ الطابور (3.14.3) =====
+# بنحفظ المهام اللي لسه ليها لازمة (منتظرة/شغالة/متوقفة/فاشلة) في ملف الحالة،
+# وبنرجّعها لما البرنامج يفتح تاني. المكتملة والمحذوفة مش بتتحفظ.
+QUEUE_MAX_SAVED = 200          # أقصى عدد مهام بنحفظها
+QUEUE_SAVE_INTERVAL = 2.0      # ثواني بين حفظة وحفظة أثناء التحميل
+QUEUE_RESTORE_STATUSES = ("waiting", "paused", "failed")
+
 
 class DownloadManagerApp:
     def __init__(self, root):
@@ -905,6 +1253,17 @@ class DownloadManagerApp:
         self._active_job = None
         self._queue_lock = threading.Lock()
         self._ui_refresh_pending = False
+        self._state_lock = threading.Lock()
+        self._queue_saved_at = 0.0
+        self._queue_dirty = False
+        # ملف الحالة بيتقرا مرة واحدة: منه بنرجّع الطابور قبل ما العامل يبدأ
+        # (لو استنينا بعد بناء الواجهة، العامل ممكن ياخد مهمة قبل ما نرجّع الباقي)
+        saved = _load_state_file(_state_file())
+        self._saved_state = saved if isinstance(saved, dict) else {}
+        try:
+            self._restore_queue(self._saved_state)
+        except Exception:
+            pass
         threading.Thread(target=self._queue_worker, daemon=True).start()
 
         # مستمع محلي لإضافة المتصفح: بيستقبل روابط من الإضافة على نفس الجهاز بس
@@ -967,6 +1326,8 @@ class DownloadManagerApp:
         filemenu.add_separator()
         filemenu.add_command(label=_t("إعادة ضبط الربط (المتصفح)"),
                              command=self._reset_binding)
+        filemenu.add_command(label=_t("تحديث yt-dlp الآن"),
+                             command=lambda: self._maybe_update_ytdlp_async(force=True))
         filemenu.add_separator()
         filemenu.add_command(label=_t("خروج نهائي"), command=self._quit_app)
         menubar.add_cascade(label=_t("الملف"), menu=filemenu)
@@ -2021,6 +2382,148 @@ class DownloadManagerApp:
         self._refresh_queue_ui()
         return job
 
+    # ===== حفظ الطابور واسترجاعه =====
+    def _serialize_job(self, job):
+        """مهمة → قاموس صغير يتحفظ في ملف الحالة.
+        بنسيب المكتملة والمحذوفة برّه (مش محتاجينها بعد إعادة التشغيل)."""
+        try:
+            if job.get("removed") or job.get("status") == "done":
+                return None
+            url = str(job.get("url") or "").strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                return None
+            status = str(job.get("status") or "waiting")
+            if status in ("downloading", "retrying"):
+                status = "waiting"      # هيكمّل من ملف .part
+            if status not in QUEUE_RESTORE_STATUSES:
+                status = "waiting"
+            headers = {}
+            for k, v in (job.get("headers") or {}).items():
+                try:
+                    headers[str(k)] = str(v)
+                except Exception:
+                    continue
+            return {
+                "id": int(job.get("id") or 0),
+                "url": url,
+                "quality": str(job.get("quality") or ""),
+                "format_code": str(job.get("format_code") or ""),
+                "status": status,
+                "progress": float(job.get("progress") or 0.0),
+                "attempts": int(job.get("attempts") or 0),
+                "title": str(job.get("title") or "")[:200],
+                "error": str(job.get("error") or "")[:400],
+                "headers": headers,
+            }
+        except Exception:
+            return None
+
+    def _queue_snapshot(self):
+        """لقطة من المهام اللي تستاهل تتحفظ (الأحدث بحد أقصى QUEUE_MAX_SAVED)."""
+        try:
+            with self._queue_lock:
+                jobs = list(self.jobs)
+        except Exception:
+            return []
+        out = []
+        for job in jobs:
+            item = self._serialize_job(job)
+            if item is not None:
+                out.append(item)
+        return out[-QUEUE_MAX_SAVED:]
+
+    def _queue_changed(self, force=False):
+        """بنحفظ الطابور بعد أي تغيير مهم — بس مش مع كل تحديث تقدم."""
+        now = time.time()
+        last = getattr(self, "_queue_saved_at", 0.0)
+        if not force and (now - last) < QUEUE_SAVE_INTERVAL:
+            self._queue_dirty = True
+            return
+        self._queue_saved_at = now
+        self._queue_dirty = False
+        try:
+            self._save_window_state()
+        except Exception:
+            pass
+
+    def _restore_queue(self, saved):
+        """يرجّع مهام الطابور من ملف الحالة. أي مهمة ناقصة أو تالفة بتتخطى
+        لوحدها من غير ما توقف باقي الطابور. بيرجع عدد اللي اترجع."""
+        raw = (saved or {}).get("queue")
+        if not isinstance(raw, list):
+            return 0
+        restored = 0
+        max_id = 0
+        jobs = []
+        for item in raw[:QUEUE_MAX_SAVED]:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                continue
+            status = str(item.get("status") or "waiting")
+            if status not in QUEUE_RESTORE_STATUSES:
+                status = "waiting"
+            try:
+                jid = int(item.get("id") or 0)
+            except (TypeError, ValueError):
+                jid = 0
+            try:
+                progress = float(item.get("progress") or 0.0)
+            except (TypeError, ValueError):
+                progress = 0.0
+            try:
+                attempts = int(item.get("attempts") or 0)
+            except (TypeError, ValueError):
+                attempts = 0
+            headers = item.get("headers")
+            if not isinstance(headers, dict):
+                headers = {}
+            headers = {str(k): str(v) for k, v in headers.items()}
+            job = {
+                "id": jid,
+                "url": url,
+                "quality": str(item.get("quality") or _t("تلقائي (أفضل جودة)")),
+                "format_code": str(item.get("format_code") or ""),
+                "status": status,
+                "progress": max(0.0, min(100.0, progress)),
+                "attempts": max(0, attempts),
+                "title": str(item.get("title") or url[:60]),
+                "error": str(item.get("error") or ""),
+                "removed": False,
+                "pause_event": threading.Event(),
+                "headers": headers,
+                "_restored": True,
+            }
+            if status == "waiting":
+                self._set_job_status(job, "في الانتظار (من آخر مرة)")
+            elif status == "paused":
+                self._set_job_status(job, "متوقف مؤقتاً ⏸")
+            else:
+                self._set_job_status(job, "فشل ❌: {err}", err=job["error"][:60])
+            if not job["format_code"]:
+                job["format_code"] = ("bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/"
+                                      "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best")
+            jobs.append(job)
+            max_id = max(max_id, jid)
+            restored += 1
+        if not jobs:
+            return 0
+        with self._queue_lock:
+            self.jobs.extend(jobs)
+            counter = getattr(self, "_job_counter", 0)
+            # ترقيم جديد يبدأ بعد أكبر رقم في الملف، عشان مايتعارضش مع مهمة قديمة
+            self._job_counter = max(counter, max_id)
+        # أي مهمة من غير رقم (أو بأرقام مكررة) تاخد رقم جديد
+        with self._queue_lock:
+            seen = set()
+            for job in self.jobs:
+                if not job.get("id") or job["id"] in seen:
+                    self._job_counter += 1
+                    job["id"] = self._job_counter
+                seen.add(job["id"])
+        return restored
+
     def _next_waiting_job(self):
         with self._queue_lock:
             for job in self.jobs:
@@ -2281,6 +2784,111 @@ class DownloadManagerApp:
             _t("خطأ"),
             _t("تعذر تنزيل ffmpeg.\nاتأكد من الإنترنت وجرّب تاني من قائمة الملف > تنزيل ffmpeg.")))
 
+    # ===== تحديث yt-dlp في الخلفية =====
+    YTDLP_REASONS = {
+        "permission": "التحديث محتاج إذن كتابة في مجلد البرنامج — نزّل النسخة الجديدة يدويًا أو شغّل البرنامج كمسؤول",
+        "corrupt": "ملف التحديث تالف",
+        "nopkg": "ملف التحديث مش فيه yt_dlp",
+        "copy": "تعذر تركيب التحديث",
+        "network": "تعذر تنزيل التحديث — اتأكد من الإنترنت",
+        "http": "السيرفر رفض تنزيل التحديث",
+        "nolink": "مفيش لينك تحديث متاح",
+        "incompatible": "الإصدار الجديد من yt-dlp مش بيشتغل على نسخة بايثون دي",
+        "python": "الإصدار الجديد من yt-dlp محتاج نسخة بايثون أحدث",
+    }
+
+    def _ytdlp_status(self, text):
+        try:
+            self.update_status(text, 0)
+        except Exception:
+            pass
+
+    def _ytdlp_reason_text(self, code):
+        return _t(self.YTDLP_REASONS.get(code or "", "تعذر تحديث yt-dlp"))
+
+    def _maybe_update_ytdlp_async(self, force=False):
+        """يفحص تحديث yt-dlp في الخلفية — مرة واحدة في نفس الوقت."""
+        if getattr(self, "_ytdlp_updating", False):
+            return
+        self._ytdlp_updating = True
+        threading.Thread(target=self._ytdlp_update_worker, args=(force,),
+                         daemon=True).start()
+
+    def _ytdlp_update_worker(self, force=False):
+        """الفحص والتحديث. ما بيبدأش وإحنا بنحمّل، وأي فشل بيسيب البرنامج شغال
+        بالإصدار القديم زي ما هو."""
+        try:
+            try:
+                last = float(getattr(self, "_ytdlp_checked_at", 0) or 0)
+            except (TypeError, ValueError):
+                last = 0.0
+            if not force and (time.time() - last) < YTDLP_CHECK_INTERVAL:
+                return
+            idle_wait = int(getattr(self, "YTDLP_IDLE_WAIT", YTDLP_IDLE_WAIT) or 0)
+            waited = 0
+            while getattr(self, "_active_job", None) is not None and waited < idle_wait:
+                time.sleep(5)
+                waited += 5
+            if getattr(self, "_active_job", None) is not None:
+                return
+            self._ytdlp_checked_at = time.time()
+            try:
+                self._save_window_state()
+            except Exception:
+                pass
+            info = _ytdlp_release_info()
+            version = str(info.get("version") or "")
+            if not version:
+                return
+            current = _ytdlp_current_version()
+            if not _needs_update(current, version):
+                return
+            if not _python_satisfies(info.get("requires_python")):
+                # الإصدار الجديد محتاج بايثون أحدث — مش هنزّله أصلاً
+                self._ytdlp_status(self._ytdlp_reason_text("python"))
+                return
+            if not info.get("wheel_url"):
+                self._ytdlp_status(self._ytdlp_reason_text("nolink"))
+                return
+            self._ytdlp_status(_t("جاري تحديث yt-dlp..."))
+            tmp = tempfile.mkdtemp(prefix="miniidm-ytdlp-dl-")
+            try:
+                wheel = os.path.join(tmp, "yt_dlp.whl")
+                ok, why = _download_ytdlp_wheel(info["wheel_url"], wheel)
+                if ok:
+                    ok, why = _install_ytdlp_wheel(wheel, _ytdlp_update_dir())
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if ok:
+                _write_ytdlp_marker(version)
+                self._ytdlp_status(_t(
+                    "yt-dlp اتحدّث لـ {version} — هيتفعّل بعد إعادة تشغيل البرنامج",
+                    version=version))
+            else:
+                self._ytdlp_status(_t("تعذر تحديث yt-dlp: {why}",
+                                      why=self._ytdlp_reason_text(why)))
+                if why == "permission":
+                    self._ytdlp_warn_once()
+        except Exception as e:
+            try:
+                self._log_error("ytdlp update failed: " + str(e))
+            except Exception:
+                pass
+        finally:
+            self._ytdlp_updating = False
+
+    def _ytdlp_warn_once(self):
+        """رسالة واضحة مرة واحدة لو التحديث محتاج إذن."""
+        if getattr(self, "_ytdlp_warned", False):
+            return
+        self._ytdlp_warned = True
+        try:
+            self.root.after(0, lambda: messagebox.showwarning(
+                "Mini IDM",
+                _t("yt-dlp محتاج يتحدّث عشان يوتيوب يفضل شغال، ومجلد البرنامج مش بيسمح بالكتابة. شغّل البرنامج كمسؤول مرة واحدة، أو استخدم الملف ← تحديث yt-dlp الآن بعد ما تظبط الإذن.")))
+        except Exception:
+            pass
+
     def _log_error(self, text):
         """يحفظ آخر خطأ في ملف في البيت، عشان يتبعت بسهولة لو حصلت مشكلة."""
         try:
@@ -2296,29 +2904,55 @@ class DownloadManagerApp:
     def _load_window_state(self):
         return _load_state_file(self._state_path())
 
-    def _save_window_state(self):
-        # اللغة بتتحفظ في نفس الملف مع الحجم والإعدادات التانية
+    def _collect_state(self):
+        """كل اللي بيتحفظ في ملف الحالة: النافذة، الإعدادات، التوكن، والطابور.
+        لو الواجهة مش متاحة (اختبارات مثلًا) بنكمل بقيم الملف القديم بدل ما نقع."""
+        state = {}
         try:
-            state = {
-                "geometry": self.root.geometry(),
-                "zoomed": self.root.state() == "zoomed",
-                "queue_visible": self.queue_visible,
-                "preferred_browser": self._preferred_browser,
-                "parts": self._parts_value,
-                "speed_limit": self._speed_limit,
-                "language": _LANG,
-                "api_token": getattr(self, "_api_token", None),
-            }
+            # Tk مش آمن من خيوط تانية، والحفظ بيحصل كمان من خيط التحميل.
+            # فحجم النافذة بنقراه من الخيط الرئيسي بس، وغير كده بنسيب القيمة القديمة.
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("not the UI thread")
+            state["geometry"] = self.root.geometry()
+            state["zoomed"] = self.root.state() == "zoomed"
         except Exception:
-            return
-        _save_state_file(state, self._state_path())
+            previous = _load_state_file(self._state_path())
+            state["geometry"] = previous.get("geometry")
+            state["zoomed"] = bool(previous.get("zoomed"))
+        state.update({
+            "queue_visible": getattr(self, "queue_visible", True),
+            "preferred_browser": getattr(self, "_preferred_browser", None),
+            "parts": getattr(self, "_parts_value", 8),
+            "speed_limit": getattr(self, "_speed_limit", 0),
+            "language": _LANG,
+            "api_token": getattr(self, "_api_token", None),
+            "ytdlp_checked_at": getattr(self, "_ytdlp_checked_at", 0),
+            "queue": self._queue_snapshot(),
+        })
+        return state
+
+    def _save_window_state(self):
+        """يحفظ كل حاجة مرة واحدة (كتابة ذرّية). بيتنادى من خيوط مختلفة،
+        ففيه قفل عشان حفظتين ما يتلخبطوش."""
+        try:
+            lock = getattr(self, "_state_lock", None)
+            if lock is None:
+                lock = self._state_lock = threading.Lock()
+            with lock:
+                return _save_state_file(self._collect_state(), self._state_path())
+        except Exception:
+            return False
 
     def _apply_saved_state(self):
-        saved = self._load_window_state()
+        saved = getattr(self, "_saved_state", None) or self._load_window_state()
         if not saved:
             return
         if saved.get("preferred_browser"):
             self._preferred_browser = saved["preferred_browser"]
+        try:
+            self._ytdlp_checked_at = float(saved.get("ytdlp_checked_at") or 0)
+        except (TypeError, ValueError):
+            self._ytdlp_checked_at = 0.0
         if saved.get("api_token"):
             # توكن الربط مع الإضافة (اتحفظ أول مرة من أول طلب جا من الإضافة)
             self._api_token = str(saved["api_token"]).strip() or None
@@ -2349,6 +2983,11 @@ class DownloadManagerApp:
                 self.root.geometry(saved["geometry"])
             except Exception:
                 pass
+        # المهام اللي رجعت من آخر مرة تظهر في القايمة على طول
+        try:
+            self._refresh_queue_ui()
+        except Exception:
+            pass
 
     PARTS_CHOICES = (4, 8, 16, 32)
 
@@ -2493,6 +3132,7 @@ class DownloadManagerApp:
         with self._queue_lock:
             self.jobs = [j for j in self.jobs if j is not job]
         self._refresh_queue_ui()
+        self._queue_changed(force=True)
         self.update_status(_t("تم حذف التحميل من القايمة"), 0)
 
     def clear_finished(self):
@@ -2502,6 +3142,7 @@ class DownloadManagerApp:
                          if j["status"] not in ("done", "failed")]
             removed = before - len(self.jobs)
         self._refresh_queue_ui()
+        self._queue_changed(force=True)
         if removed:
             self.update_status(_t("تم مسح {n} من التحميلات المكتملة", n=removed), 0)
         else:
@@ -3812,4 +4453,6 @@ if __name__ == "__main__":
         root.after(700, app._hide_to_tray)
     if os.name == "nt":
         root.after(1500, lambda: app._install_ffmpeg_async(True, startup=True))
+    # تحديث yt-dlp في الخلفية (مرة كل 12 ساعة، وما بيبدأش وإحنا بنحمّل)
+    root.after(4000, lambda: app._maybe_update_ytdlp_async())
     root.mainloop()
