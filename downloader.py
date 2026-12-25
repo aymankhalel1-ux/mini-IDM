@@ -336,6 +336,419 @@ def _read_ytdlp_marker():
         return {}
 
 
+# ================= تحديث البرنامج نفسه =================
+# البرنامج بيسأل GitHub releases (من غير توكن) عن أحدث إصدار، بينزّل الـSetup،
+# وبيتأكد من الـsha256 قبل أي تشغيل. القواعد اللي مش بتتغيّر:
+#   - مفيش هاش مطابق = مفيش تشغيل خالص.
+#   - لينك مش https أو من مضيف مش معروف = مرفوض (وكذلك بعد أي redirect).
+#   - إصدار أقدم من الشغال = مرفوض (مافيش downgrade).
+APP_REPO = "aymankhalel1-ux/mini-IDM"
+APP_RELEASES_API = "https://api.github.com/repos/" + APP_REPO + "/releases?per_page=30"
+APP_RELEASE_PAGE = "https://github.com/" + APP_REPO + "/releases/latest"
+APP_UPDATE_INTERVAL = 24 * 3600      # فحص مرة كل يوم
+APP_UPDATE_IDLE_WAIT = 900           # نستنى التحميل الحالي يخلص (15 دقيقة)
+APP_UPDATE_MAX_BYTES = 300 * 1024 * 1024
+APP_UPDATE_HOSTS = (
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+)
+APP_UPDATE_APPLY_FLAG = "--apply-update"   # نسخة مساعدة بتشغّل المثبّت بعد القفل
+APP_UPDATE_APPLY_DELAY = 2                  # ثواني نستناها لحد ما البرنامج يقفل
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _version_key(text):
+    """'3.14.3' → (3, 14, 3, 0). بنكمّل لأربع خانات عشان 3.14 = 3.14.0."""
+    parts = [int(n) for n in re.findall(r"\d+", str(text or ""))[:4]]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _compare_versions(a, b):
+    """1 لو a أحدث من b، -1 لو a أقدم، 0 لو نفس الإصدار."""
+    ka, kb = _version_key(a), _version_key(b)
+    if ka > kb:
+        return 1
+    if ka < kb:
+        return -1
+    return 0
+
+
+def _safe_update_url(url):
+    """لينك التحديث لازم https ومضيف معروف (GitHub). بيرجع True/False."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+    except Exception:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    if parts.username or parts.password:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for allowed in APP_UPDATE_HOSTS:
+        if host == allowed or host.endswith("." + allowed):
+            return True
+    return False
+
+
+def _parse_checksums(text, filename=""):
+    """بيطلع الـsha256 من نص ملف checksums أو من notes الإصدار.
+
+    بيفهم: '<hash>  <name>' و 'SHA256 (name) = <hash>' و 'sha256: <hash>'.
+    لو الاسم مطلوب ومش مكتوب جانب أي هاش، بناخد الهاش الوحيد في النص بس؛
+    لو فيه أكتر من هاش من غير أسماء بنرفض (مافيش تخمين)."""
+    body = str(text or "")
+    if not body:
+        return ""
+    base = os.path.basename(str(filename or "")).strip().lower()
+    named, loose = [], []
+    for line in body.splitlines():
+        found = _HEX64.findall(line)
+        if not found:
+            continue
+        low = line.lower()
+        for value in found:
+            loose.append(value.lower())
+            if base and base in low:
+                named.append(value.lower())
+    if named:
+        return named[0]
+    if len(set(loose)) == 1:
+        return loose[0]
+    return ""
+
+
+def _http_get_text(url, timeout=20, http=None, limit=65536):
+    """بيقرا ملف نصي صغير (checksums) من لينك آمن. بيرجع "" لو فشل."""
+    if not _safe_update_url(url):
+        return ""
+    getter = http or (lambda u: requests.get(
+        u, timeout=timeout, headers={"User-Agent": NEUTRAL_UA}))
+    resp = None
+    try:
+        resp = getter(url)
+        try:
+            code = int(getattr(resp, "status_code", 200) or 200)
+        except (TypeError, ValueError):
+            code = 200
+        if code >= 400:
+            return ""
+        if not _safe_update_url(getattr(resp, "url", url) or url):
+            return ""
+        return (resp.content or b"")[:limit].decode("utf-8", "replace")
+    except Exception:
+        return ""
+    finally:
+        try:
+            if resp is not None:
+                resp.close()
+        except Exception:
+            pass
+
+
+def _pick_setup_asset(assets, version=""):
+    """ملف المثبّت من أصول الإصدار (MiniIDM-Setup-3.14.4.exe وأمثاله)."""
+    best, best_score = {}, -1
+    for asset in (assets or []):
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        low = name.lower()
+        if not low.endswith(".exe"):
+            continue
+        if "setup" not in low and "installer" not in low:
+            continue
+        url = str(asset.get("browser_download_url") or "")
+        if not _safe_update_url(url):
+            continue
+        score = 1
+        if low.startswith("miniidm"):
+            score += 1
+        if version and str(version).lower() in low:
+            score += 2
+        if score > best_score:
+            best, best_score = asset, score
+    return best
+
+
+def _asset_sha256(asset, release=None, timeout=20, http=None):
+    """هاش الـsha256 للملف: من digest في الـAPI، أو من ملف checksums، أو من الـnotes."""
+    digest = str((asset or {}).get("digest") or "").strip().lower()
+    if digest.startswith("sha256:"):
+        value = digest.split(":", 1)[1].strip()
+        if _HEX64.fullmatch(value):
+            return value
+    name = os.path.basename(str((asset or {}).get("name") or ""))
+    for other in ((release or {}).get("assets") or []):
+        if not isinstance(other, dict):
+            continue
+        oname = str(other.get("name") or "")
+        if not oname or oname == name:
+            continue
+        low = oname.lower()
+        if "sha256" not in low and "checksum" not in low:
+            continue
+        text = _http_get_text(str(other.get("browser_download_url") or ""),
+                              timeout=timeout, http=http)
+        value = _parse_checksums(text, name)
+        if value:
+            return value
+    return _parse_checksums(str((release or {}).get("notes") or ""), name)
+
+
+def _pick_release(releases, current):
+    """أحدث إصدار منشور (بيتخطى المسودات) لو أحدث من الشغال.
+
+    بيرجع {} لو مفيش أحدث، أو لو اللي على GitHub أقدم/مساوي (حماية downgrade).
+    الإصدارات المعلّمة «تجريبي» بتتحسب: المشروع بينشر إصداراته كلها كده، ولو
+    استنينا الـ«latest» الرسمي هنشوف إصدار قديم ونحاول ننزّل أقدم من الشغال."""
+    best, best_key = {}, None
+    for rel in (releases or []):
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        version = tag.lstrip("vV").strip()
+        if not re.search(r"\d", version):
+            continue
+        key = _version_key(version)
+        if best_key is None or key > best_key:
+            best, best_key = rel, key
+    if not best:
+        return {}
+    version = str(best.get("tag_name") or "").strip().lstrip("vV").strip()
+    if _compare_versions(version, current) <= 0:
+        return {}
+    return {
+        "version": version,
+        "tag": str(best.get("tag_name") or ""),
+        "prerelease": bool(best.get("prerelease")),
+        "notes": str(best.get("body") or ""),
+        "page": str(best.get("html_url") or APP_RELEASE_PAGE),
+        "assets": best.get("assets") or [],
+        "published_at": str(best.get("published_at") or ""),
+    }
+
+
+def _app_releases(timeout=20, http=None):
+    """قايمة إصدارات GitHub (من غير توكن). [] لو الشبكة مش متاحة."""
+    getter = http or (lambda u: requests.get(
+        u, timeout=timeout,
+        headers={"User-Agent": NEUTRAL_UA, "Accept": "application/vnd.github+json"}))
+    resp = None
+    try:
+        resp = getter(APP_RELEASES_API)
+        try:
+            code = int(getattr(resp, "status_code", 200) or 200)
+        except (TypeError, ValueError):
+            code = 200
+        if code >= 400:
+            return []
+        data = json.loads((resp.content or b"").decode("utf-8", "replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+    finally:
+        try:
+            if resp is not None:
+                resp.close()
+        except Exception:
+            pass
+
+
+def _download_installer(url, dest_path, expected_sha, timeout=60, http=None,
+                        max_bytes=APP_UPDATE_MAX_BYTES):
+    """بينزّل المثبّت ويحسب الهاش وهو بينزل، وما بيحفظش الملف إلا لو مطابق.
+
+    بيرجع (True, "") أو (False, سبب): badurl / nohash / network / http /
+    toobig / empty / hash."""
+    if not _safe_update_url(url):
+        return False, "badurl"
+    expected = str(expected_sha or "").strip().lower()
+    if not _HEX64.fullmatch(expected):
+        return False, "nohash"
+    part = str(dest_path) + ".part"
+    digest = hashlib.sha256()
+    total = 0
+    resp = None
+    getter = http or (lambda u: requests.get(
+        u, stream=True, timeout=timeout, allow_redirects=True,
+        headers={"User-Agent": NEUTRAL_UA}))
+    try:
+        resp = getter(url)
+        # الـredirect ممكن يودّينا مكان تاني — لازم يفضل https ومضيف معروف
+        if not _safe_update_url(getattr(resp, "url", url) or url):
+            return False, "badurl"
+        try:
+            code = int(getattr(resp, "status_code", 200) or 200)
+        except (TypeError, ValueError):
+            code = 200
+        if code >= 400:
+            return False, "http"
+        with open(part, "wb") as f:
+            chunks = getattr(resp, "iter_content", None)
+            if callable(chunks):
+                for chunk in chunks(chunk_size=262144):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return False, "toobig"
+                    digest.update(chunk)
+                    f.write(chunk)
+            else:
+                data = resp.content or b""
+                total = len(data)
+                if total > max_bytes:
+                    return False, "toobig"
+                digest.update(data)
+                f.write(data)
+        if total <= 0:
+            return False, "empty"
+        if not hmac.compare_digest(digest.hexdigest(), expected):
+            return False, "hash"
+        os.replace(part, dest_path)
+        return True, ""
+    except Exception:
+        return False, "network"
+    finally:
+        try:
+            if resp is not None:
+                resp.close()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+
+
+def _installer_flags(path):
+    """أعلام التثبيت الصامت حسب نوع المثبّت.
+
+    الملف اللي بينزل فعلًا (MiniIDM-Setup) معمول بـ NSIS، وفي المشروع كمان
+    installer.iss لـ Inno Setup — والـ Inno مش بيفهم /S (ده بتاع NSIS). عشان
+    كده بنقرا نوع المثبّت من جوه الملف نفسه ونبعت الأعلام الصح، وإلا التثبيت
+    هيطلع بشاشاته بدل ما يبقى صامت."""
+    inno, nsis = b"Inno Setup", b"Nullsoft"
+    hit_inno = hit_nsis = False
+    try:
+        with open(path, "rb") as f:
+            tail = b""
+            while True:
+                chunk = f.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                window = tail + chunk
+                hit_inno = hit_inno or inno in window
+                hit_nsis = hit_nsis or nsis in window
+                if hit_inno or hit_nsis:
+                    break
+                tail = window[-16:]
+    except Exception:
+        hit_inno = hit_nsis = False
+    if hit_inno:
+        return ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]
+    return ["/S"]
+
+
+def _run_installer(path, flags=None, spawn=None):
+    """يشغّل المثبّت (بعد التحقق من الهاش بس). بيرجع (True, "") أو (False, سبب):
+    missing / run."""
+    if not path or not os.path.isfile(path):
+        return False, "missing"
+    args = [path] + list(flags if flags is not None else _installer_flags(path))
+    runner = spawn or subprocess.Popen
+    try:
+        runner(args, close_fds=True)
+        return True, ""
+    except Exception:
+        return False, "run"
+
+
+def _spawn_installer_helper(installer_path, flags=None, spawn=None):
+    """بيشغّل نسخة من البرنامج نفسه تستنى لحد ما يقفل وتشغّل المثبّت.
+
+    المثبّت ما يقدرش يستبدل ملف الـexe وهو شغال، فالقفل لازم يحصل الأول."""
+    runner = spawn or subprocess.Popen
+    try:
+        runner([sys.executable, APP_UPDATE_APPLY_FLAG, str(installer_path)]
+               + list(flags or []), close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
+def _apply_update_from_args(argv, spawn=None, delay=None):
+    """نسخة مساعدة: بتستنى ثانيتين وتشغّل المثبّت. مفيش واجهة هنا.
+
+    بترجع True لو العملية كانت نسخة تحديث (خلصت وخلاص)، وFalse لو مش كده."""
+    args = [str(a) for a in (argv or [])]
+    low = [a.lower() for a in args]
+    if APP_UPDATE_APPLY_FLAG not in low:
+        return False
+    rest = args[low.index(APP_UPDATE_APPLY_FLAG) + 1:]
+    if not rest:
+        return True
+    try:
+        time.sleep(APP_UPDATE_APPLY_DELAY if delay is None else delay)
+    except Exception:
+        pass
+    runner = spawn or subprocess.Popen
+    try:
+        runner([rest[0]] + rest[1:], close_fds=True)
+    except Exception:
+        pass
+    return True
+
+
+def _app_update_marker_path():
+    """ملف صغير بيتكتب بعد تشغيل المثبّت، عشان «تم التثبيت» تتقال بعد الفتح."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"),
+                                                          ".local", "share")
+    return os.path.join(base, "MiniIDM", "app-update.json")
+
+
+def _write_app_update_marker(version):
+    try:
+        path = _app_update_marker_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"version": str(version), "at": int(time.time())}, f)
+        return True
+    except Exception:
+        return False
+
+
+def _read_app_update_marker():
+    try:
+        with open(_app_update_marker_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clear_app_update_marker():
+    try:
+        os.remove(_app_update_marker_path())
+        return True
+    except Exception:
+        return False
+
+
 # ================= اللغة: عربي / إنجليزي =================
 # جدول ترجمة واحد: المفتاح هو النص العربي بالحرف زي ما هو مكتوب في الكود،
 # والقيمة هي النص الإنجليزي. النص العربي نفسه ما بيتغيّرش خالص، فالنسخة
@@ -648,6 +1061,42 @@ _AR_EN = {
         "yt-dlp needs to update to keep YouTube working, but the app folder is not "
         "writable. Run the app as administrator once, or use File > Update yt-dlp "
         "now after fixing the permission.",
+    # --- تحديث البرنامج نفسه ---
+    "فحص التحديثات": "Check for updates",
+    "لا تسأل عن التحديثات": "Do not ask about updates",
+    "تعذر تحديث البرنامج": "Could not update the app",
+    "تعذر تحديث البرنامج: {why}": "Could not update the app: {why}",
+    "تعذر الاتصال بسيرفر التحديث — اتأكد من الإنترنت":
+        "Could not reach the update server - check your connection",
+    "سيرفر التحديث رفض الطلب": "The update server refused the request",
+    "لينك التحديث مش https أو من مصدر مش معروف":
+        "The update link is not https, or comes from an unknown source",
+    "مفيش checksum للإصدار الجديد، فمش هنشغّل أي ملف مش متحقق منه":
+        "The new version has no checksum, so nothing unverified will be run",
+    "الـsha256 مش مطابق — الملف اتشال ومش هيتشغّل":
+        "The sha256 does not match - the file was deleted and will not be run",
+    "حجم التحديث أكبر من المسموح": "The update is bigger than the allowed size",
+    "الملف اللي نزل فاضي": "The downloaded file is empty",
+    "ملف التحديث مش موجود": "The update file is missing",
+    "تعذر تشغيل المثبّت": "Could not start the installer",
+    "الإصدار الجديد مفيهوش ملف تثبيت": "The new version has no installer file",
+    "أنت على أحدث إصدار ({version})": "You are on the latest version ({version})",
+    "في إصدار جديد {version} — بجيب الهاش...":
+        "New version {version} is out - fetching its hash...",
+    "جاري تنزيل التحديث {version}...": "Downloading update {version}...",
+    "تعذر تنزيل التحديث: {why}": "Could not download the update: {why}",
+    "التحديث {version} نزل والهاش مطابق":
+        "Update {version} downloaded and its hash matches",
+    "في إصدار جديد {version}.\nالتحميل من هنا:\n{link}":
+        "New version {version} is out.\nDownload it here:\n{link}",
+    "في إصدار جديد {version} — نزّله من {link}":
+        "New version {version} is out - download it from {link}",
+    "التحديث {version} نزل والهاش مطابق.\nنقفل البرنامج ونثبّته دلوقتي؟":
+        "Update {version} downloaded and its hash matches.\nClose the app and "
+        "install it now?",
+    "جاري تثبيت التحديث {version}...": "Installing update {version}...",
+    "تم تثبيت التحديث {version} بنجاح":
+        "Update {version} was installed successfully",
     "الرابط موجود في الطابور بالفعل": "This link is already in the queue",
     "تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل":
         "Link sent to the app - pick a quality and click Start download",
@@ -1246,6 +1695,10 @@ class DownloadManagerApp:
         self._pending_fetch_url = None
         self._speed_limit = 0
         self._url_headers = {}   # آخر رابط اتطلب جلب جوداته
+        # تحديث البرنامج نفسه: وقت آخر فحص، وإعداد «لا تسأل»، وقفل يمنع فحصين مع بعض
+        self._app_update_checked_at = 0.0
+        self._skip_updates = False
+        self._app_update_busy = False
 
         # طابور التحميلات: قائمة مهام + عامل خلفي بينزّلها واحدة ورا التانية
         self.jobs = []
@@ -1291,6 +1744,11 @@ class DownloadManagerApp:
         self._build_ui()
         # استرجاع حالة النافذة والقايمة من آخر مرة (الحجم، التكبير، إخفاء القايمة)
         self._apply_saved_state()
+        # لو المثبّت كان اشتغل آخر مرة، الإصدار ده هو الجديد — نقول تم التثبيت مرة واحدة
+        try:
+            self._report_installed_update()
+        except Exception:
+            pass
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         # مراقبة الحافظة: أول ما تنسخ رابط تحميل يتحط في الخانة لوحده
         try:
@@ -1328,6 +1786,12 @@ class DownloadManagerApp:
                              command=self._reset_binding)
         filemenu.add_command(label=_t("تحديث yt-dlp الآن"),
                              command=lambda: self._maybe_update_ytdlp_async(force=True))
+        filemenu.add_command(label=_t("فحص التحديثات"),
+                             command=lambda: self._maybe_check_app_update_async(force=True))
+        self._skip_updates_var = tk.BooleanVar(value=bool(getattr(self, "_skip_updates", False)))
+        filemenu.add_checkbutton(label=_t("لا تسأل عن التحديثات"),
+                                 variable=self._skip_updates_var,
+                                 command=self._on_skip_updates_toggle)
         filemenu.add_separator()
         filemenu.add_command(label=_t("خروج نهائي"), command=self._quit_app)
         menubar.add_cascade(label=_t("الملف"), menu=filemenu)
@@ -2889,6 +3353,196 @@ class DownloadManagerApp:
         except Exception:
             pass
 
+    # ===== تحديث البرنامج نفسه =====
+    APP_UPDATE_REASONS = {
+        "network": "تعذر الاتصال بسيرفر التحديث — اتأكد من الإنترنت",
+        "http": "سيرفر التحديث رفض الطلب",
+        "badurl": "لينك التحديث مش https أو من مصدر مش معروف",
+        "nohash": "مفيش checksum للإصدار الجديد، فمش هنشغّل أي ملف مش متحقق منه",
+        "hash": "الـsha256 مش مطابق — الملف اتشال ومش هيتشغّل",
+        "toobig": "حجم التحديث أكبر من المسموح",
+        "empty": "الملف اللي نزل فاضي",
+        "missing": "ملف التحديث مش موجود",
+        "run": "تعذر تشغيل المثبّت",
+        "nosetup": "الإصدار الجديد مفيهوش ملف تثبيت",
+    }
+
+    def _app_update_status(self, text):
+        try:
+            self.update_status(text, 0)
+        except Exception:
+            pass
+
+    def _app_update_reason_text(self, code):
+        return _t(self.APP_UPDATE_REASONS.get(code or "", "تعذر تحديث البرنامج"))
+
+    def _maybe_check_app_update_async(self, force=False):
+        """يفحص تحديث البرنامج في الخلفية — مرة واحدة في نفس الوقت."""
+        if getattr(self, "_app_update_busy", False):
+            return
+        self._app_update_busy = True
+        threading.Thread(target=self._app_update_worker, args=(force,),
+                         daemon=True).start()
+
+    def _app_update_worker(self, force=False):
+        """الفحص والتنزيل. ما بيبدأش وإحنا بنحمّل، وما بيشغّلش أي ملف قبل
+        ما الهاش يطابق. أي فشل بيسيب البرنامج زي ما هو."""
+        try:
+            if not force and getattr(self, "_skip_updates", False):
+                return
+            try:
+                last = float(getattr(self, "_app_update_checked_at", 0) or 0)
+            except (TypeError, ValueError):
+                last = 0.0
+            if not force and (time.time() - last) < APP_UPDATE_INTERVAL:
+                return
+            idle_wait = int(getattr(self, "APP_UPDATE_IDLE_WAIT", APP_UPDATE_IDLE_WAIT) or 0)
+            waited = 0
+            while getattr(self, "_active_job", None) is not None and waited < idle_wait:
+                time.sleep(5)
+                waited += 5
+            if getattr(self, "_active_job", None) is not None:
+                return      # فيه تحميل شغال — ما بنعملش تحديث في نصه
+            self._app_update_checked_at = time.time()
+            try:
+                self._save_window_state()
+            except Exception:
+                pass
+            releases = _app_releases()
+            if not releases:
+                return      # الشبكة مش متاحة — ما بنقولش للمستخدم حاجة غلط
+            release = _pick_release(releases, APP_VERSION)
+            if not release:
+                if force:
+                    self._app_update_status(_t("أنت على أحدث إصدار ({version})",
+                                               version=APP_VERSION))
+                return
+            version = str(release.get("version") or "")
+            if _compare_versions(version, APP_VERSION) <= 0:
+                return      # حماية إضافية: مافيش تنزيل لإصدار أقدم
+            self._app_update_status(_t("في إصدار جديد {version} — بجيب الهاش...",
+                                       version=version))
+            asset = _pick_setup_asset(release.get("assets"), version)
+            if not asset:
+                self._app_update_status(self._app_update_reason_text("nosetup"))
+                return
+            url = str(asset.get("browser_download_url") or "")
+            sha = _asset_sha256(asset, release)
+            if not sha:
+                # مفيش هاش = مفيش تنزيل ولا تشغيل
+                self._app_update_status(self._app_update_reason_text("nohash"))
+                return
+            if os.name != "nt":
+                # التثبيت على لينكس/ماك بإيد المستخدم — بنعرض اللينك بس
+                self._app_update_offer_link(version, str(release.get("page") or ""), url)
+                return
+            self._app_update_status(_t("جاري تنزيل التحديث {version}...", version=version))
+            tmp_dir = tempfile.mkdtemp(prefix="miniidm-update-")
+            name = os.path.basename(str(asset.get("name") or "")) or "MiniIDM-Setup.exe"
+            dest = os.path.join(tmp_dir, name)
+            ok, why = _download_installer(url, dest, sha)
+            if not ok:
+                self._app_update_status(_t("تعذر تنزيل التحديث: {why}",
+                                           why=self._app_update_reason_text(why)))
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return
+            self._app_update_status(_t("التحديث {version} نزل والهاش مطابق",
+                                       version=version))
+            self._app_update_prompt_install(version, dest)
+        except Exception as e:
+            try:
+                self._log_error("app update failed: " + str(e))
+            except Exception:
+                pass
+        finally:
+            self._app_update_busy = False
+
+    def _app_update_offer_link(self, version, page, url):
+        """على لينكس/ماك: مفيش تثبيت تلقائي — لينك التحميل وبس."""
+        link = page or APP_RELEASE_PAGE
+
+        def show():
+            try:
+                messagebox.showinfo(
+                    "Mini IDM",
+                    _t("في إصدار جديد {version}.\nالتحميل من هنا:\n{link}",
+                       version=version, link=link))
+            except Exception:
+                pass
+
+        try:
+            self.root.after(0, show)
+        except Exception:
+            pass
+        self._app_update_status(_t("في إصدار جديد {version} — نزّله من {link}",
+                                   version=version, link=link))
+
+    def _app_update_prompt_install(self, version, path):
+        """بنسأل قبل التثبيت: التثبيت بيقفل البرنامج."""
+        def ask():
+            try:
+                go = messagebox.askyesno(
+                    "Mini IDM",
+                    _t("التحديث {version} نزل والهاش مطابق.\nنقفل البرنامج ونثبّته دلوقتي؟",
+                       version=version))
+            except Exception:
+                go = False
+            if go:
+                self._install_app_update(version, path)
+
+        try:
+            self.root.after(0, ask)
+        except Exception:
+            pass
+
+    def _start_update_installer(self, path):
+        """يشغّل التحديث بعد قفل البرنامج. بيرجع (True, "") أو (False, سبب)."""
+        if not path or not os.path.isfile(path):
+            return False, "missing"
+        flags = _installer_flags(path)
+        if os.name == "nt":
+            # المثبّت بيستنى لحد ما البرنامج يقفل، وإلا ملف الـexe يبقى مقفول
+            ok = _spawn_installer_helper(path, flags)
+        else:
+            ok, _why = _run_installer(path, flags)
+        return (True, "") if ok else (False, "run")
+
+    def _install_app_update(self, version, path):
+        """يشغّل المثبّت بصمت ويقفل البرنامج. بيرجع True لو اتشغّل."""
+        ok, why = self._start_update_installer(path)
+        if not ok:
+            self._app_update_status(_t("تعذر تحديث البرنامج: {why}",
+                                       why=self._app_update_reason_text(why)))
+            return False
+        _write_app_update_marker(version)
+        self._app_update_status(_t("جاري تثبيت التحديث {version}...", version=version))
+        try:
+            self.root.after(600, self._quit_app)
+        except Exception:
+            pass
+        return True
+
+    def _report_installed_update(self):
+        """لو التحديث اللي اتركّب آخر مرة بقى هو الإصدار الشغال، نقول تم التثبيت."""
+        marker = _read_app_update_marker()
+        version = str((marker or {}).get("version") or "")
+        if not version:
+            return
+        _clear_app_update_marker()
+        if _compare_versions(APP_VERSION, version) == 0:
+            self._app_update_status(_t("تم تثبيت التحديث {version} بنجاح", version=version))
+
+    def _on_skip_updates_toggle(self):
+        """«لا تسأل عن التحديثات»: بيوقف الفحص التلقائي (الفحص اليدوي شغال)."""
+        try:
+            self._skip_updates = bool(self._skip_updates_var.get())
+        except Exception:
+            self._skip_updates = False
+        try:
+            self._save_window_state()
+        except Exception:
+            pass
+
     def _log_error(self, text):
         """يحفظ آخر خطأ في ملف في البيت، عشان يتبعت بسهولة لو حصلت مشكلة."""
         try:
@@ -2927,6 +3581,8 @@ class DownloadManagerApp:
             "language": _LANG,
             "api_token": getattr(self, "_api_token", None),
             "ytdlp_checked_at": getattr(self, "_ytdlp_checked_at", 0),
+            "app_update_checked_at": getattr(self, "_app_update_checked_at", 0),
+            "skip_updates": bool(getattr(self, "_skip_updates", False)),
             "queue": self._queue_snapshot(),
         })
         return state
@@ -2953,6 +3609,16 @@ class DownloadManagerApp:
             self._ytdlp_checked_at = float(saved.get("ytdlp_checked_at") or 0)
         except (TypeError, ValueError):
             self._ytdlp_checked_at = 0.0
+        try:
+            self._app_update_checked_at = float(saved.get("app_update_checked_at") or 0)
+        except (TypeError, ValueError):
+            self._app_update_checked_at = 0.0
+        self._skip_updates = bool(saved.get("skip_updates"))
+        try:
+            if getattr(self, "_skip_updates_var", None) is not None:
+                self._skip_updates_var.set(self._skip_updates)
+        except Exception:
+            pass
         if saved.get("api_token"):
             # توكن الربط مع الإضافة (اتحفظ أول مرة من أول طلب جا من الإضافة)
             self._api_token = str(saved["api_token"]).strip() or None
@@ -4431,6 +5097,9 @@ def _already_running():
 
 
 if __name__ == "__main__":
+    # نسخة مساعدة من التحديث: تستنى البرنامج يقفل، تشغّل المثبّت، وتخرج
+    if _apply_update_from_args(sys.argv[1:]):
+        sys.exit(0)
     try:
         # نشتغل من مجلد قابل للكتابة (مش مجلد البرنامج نفسه، لأنه في Program Files
         # ومش مسموح للبرنامج يكتب فيه — yt-dlp بيكتب ملفات مؤقتة في المجلد الحالي)
@@ -4455,4 +5124,6 @@ if __name__ == "__main__":
         root.after(1500, lambda: app._install_ffmpeg_async(True, startup=True))
     # تحديث yt-dlp في الخلفية (مرة كل 12 ساعة، وما بيبدأش وإحنا بنحمّل)
     root.after(4000, lambda: app._maybe_update_ytdlp_async())
+    # فحص تحديث البرنامج نفسه في الخلفية (مرة كل 24 ساعة، بعد ما البرنامج يستقر)
+    root.after(20000, lambda: app._maybe_check_app_update_async())
     root.mainloop()
