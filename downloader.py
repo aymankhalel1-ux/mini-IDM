@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import http.server
 import ipaddress
 import json
@@ -16,6 +18,22 @@ from tkinter import ttk, filedialog, messagebox
 from concurrent.futures import ThreadPoolExecutor
 import requests
 import yt_dlp
+
+# curl_cffi اختياري: بيدّي بصمة TLS/HTTP2 بتاعة متصفح حقيقي، فبيفتح مواقع
+# بتحمي نفسها بفحص بصمة (Cloudflare وغيره) وبتضرب 403 لـ requests العادي.
+# لو مش متثبت، البرنامج بيشتغل عادي بـ requests و UA محايد (شوف NEUTRAL_UA).
+try:
+    from curl_cffi import requests as _cffi_requests
+except Exception:      # مش متثبت، أو إصدار مش متوافق
+    _cffi_requests = None
+
+# أخطاء الشبكة من المحركين — بنصطادها في نفس المكان
+NETWORK_ERRORS = (requests.exceptions.RequestException, OSError)
+if _cffi_requests is not None:
+    try:
+        NETWORK_ERRORS = NETWORK_ERRORS + (_cffi_requests.exceptions.RequestException,)
+    except Exception:
+        pass
 
 
 # ================= اللغة: عربي / إنجليزي =================
@@ -296,6 +314,14 @@ _AR_EN = {
         "This link points to your local network - the app will not download from it "
         "for security reasons",
     "طلبات كتير — استنى شوية وجرّب تاني": "Too many requests - wait a moment and try again",
+    "العنوان اللي الرابط بيوصل له داخلي — التحميل اتوقف لأسباب أمان":
+        "This link resolves to a local address - the download was stopped for "
+        "security reasons",
+    "تحويلات كتير على الرابط — التحميل اتوقف":
+        "Too many redirects on this link - the download was stopped",
+    "تم مسح الربط. أول طلب جديد من إضافة المتصفح هيربط من جديد.":
+        "Binding cleared. The next request from the browser extension will pair again.",
+    "إعادة ضبط الربط (المتصفح)": "Reset browser binding",
     "الرابط موجود في الطابور بالفعل": "This link is already in the queue",
     "تم إرسال الرابط إلى البرنامج — اختر الجودة ودوس بدء التحميل":
         "Link sent to the app - pick a quality and click Start download",
@@ -804,10 +830,42 @@ def _adaptive_conns_step(state, conns, speed):
     return "hold", conns
 
 
-# مواقع كتير (ويكيبيديا، سينماناو، وغيرهم) بترفض طلبات من غير User-Agent
-# بتاع متصفح حقيقي، فبتضرب 403. ده الافتراضي لما مفيش UA جاي من الإضافة.
-BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# مواقع كتير بترفض طلبات من غير User-Agent معقول فبتضرب 403. زمان كنا بنقول
+# إننا كروم 131، وده طلع بيضر أكتر ما بينفع: البصمة (TLS/HTTP2) مش بصمة كروم،
+# فمواقع بتحمي نفسها بفحص البصمة بترفض الطلب (w3.org رجّع 403، وHetzner قطع
+# الاتصال)، بينما نفس الطلب بـ UA صادق عدّى 206. فبقى الافتراضي UA محايد
+# بيقول الحقيقة، والبصمة الحقيقية بتيجي من curl_cffi لما يكون متثبت.
+APP_VERSION = "3.14.1"
+NEUTRAL_UA = ("MiniIDM/%s (+https://github.com/aymankhalel1-ux/mini-IDM)"
+              % APP_VERSION)
+# اسم قديم، لسه مستخدم في أماكن كتير — بيشاور على نفس القيمة
+BROWSER_UA = NEUTRAL_UA
+# البصمة اللي بنقلّدها بـ curl_cffi لما الموقع يرفض requests العادي
+IMPERSONATE_TARGET = "chrome"
+MAX_REDIRECTS = 5          # أقصى عدد تحويلات بنمشي فيها في الطلب الواحد
+
+
+def _ytdlp_impersonate():
+    """خيار impersonate لـ yt-dlp — بس لو curl_cffi متثبت.
+    مواقع زي Vimeo بترفض أي طلب من غير بصمة متصفح حقيقية."""
+    if _cffi_requests is None:
+        return {}
+    try:
+        return {"impersonate": IMPERSONATE_TARGET}
+    except Exception:
+        return {}
+
+
+# ===== حماية السيرفر المحلي =====
+# حد المعدّل لكل مسار لوحده، ولكل مصدر لوحده: طلبات موقع مرفوضة ما بتاكلش من
+# ميزانية طلبات الإضافة الشرعية. ومصدر بيكرر الرفض بياخد عقوبة تصاعدية.
+RATE_WINDOW = 60
+RATE_LIMITS = {"ping": 120, "add": 30, "open": 30, "check": 60, "show": 60}
+RATE_DEFAULT_LIMIT = 40
+REJECT_FREE = 5          # عدد رفوض مسموح قبل ما العقوبة تبدأ
+PENALTY_BASE = 2         # ثواني
+PENALTY_MAX = 60
+TOKEN_HEADER = "X-MiniIDM-Token"
 
 
 class DownloadManagerApp:
@@ -820,7 +878,7 @@ class DownloadManagerApp:
         # والقوايم والأزرار يتكتبوا باللغة الصح من أول مرة
         _LANG = _saved_language()
         # رقم الإصدار بره الترجمة عشان ما يحتاجش تعديل في الجدول كل مرة
-        self.root.title(_t("مدير التحميلات") + " - Mini IDM 3.14.1")
+        self.root.title(_t("مدير التحميلات") + " - Mini IDM " + APP_VERSION)
         self.root.geometry("700x620")
         self.root.resizable(True, True)
 
@@ -852,6 +910,11 @@ class DownloadManagerApp:
         # مستمع محلي لإضافة المتصفح: بيستقبل روابط من الإضافة على نفس الجهاز بس
         self._extension_listener_on = False
         self._rate_hits = []
+        self._rate_buckets = {}
+        self._reject_log = {}
+        self._penalty_until = {}
+        self._penalty_level = {}
+        self._api_token = None       # توكن الربط مع الإضافة (trust on first use)
         self._rate_lock = threading.Lock()
         self._server = None
         threading.Thread(target=self._start_extension_listener, daemon=True).start()
@@ -901,6 +964,9 @@ class DownloadManagerApp:
         self._clip_var = tk.BooleanVar(value=self._clip_on)
         filemenu.add_checkbutton(label=_t("مراقبة الحافظة (تلتقط الرابط لوحدها)"),
                                  variable=self._clip_var, command=self._on_clip_toggle)
+        filemenu.add_separator()
+        filemenu.add_command(label=_t("إعادة ضبط الربط (المتصفح)"),
+                             command=self._reset_binding)
         filemenu.add_separator()
         filemenu.add_command(label=_t("خروج نهائي"), command=self._quit_app)
         menubar.add_cascade(label=_t("الملف"), menu=filemenu)
@@ -1300,6 +1366,7 @@ class DownloadManagerApp:
         try:
             ydl_opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
                         "socket_timeout": 20}
+            ydl_opts.update(_ytdlp_impersonate())
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             if info and info.get("formats"):
@@ -1312,6 +1379,11 @@ class DownloadManagerApp:
         """يختار طريقة التحميل لوحده: فيديو (أي موقع مدعوم) أو ملف مباشر."""
         url = self._normalize_video_url(job["url"])
         job["url"] = url
+        # فحص تاني للعنوان لحظة التنفيذ (الاسم ممكن يتغيّر بعد وقت الإضافة)
+        if self._url_is_internal(url):
+            raise RuntimeError(_t(
+                "الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
+                "لأسباب أمان", raw=True))
         if self.is_youtube_url(url) and "watch?v=" not in url:
             raise RuntimeError(_t(
                 "ده لينك قناة أو قائمة تشغيل، مش فيديو.\n"
@@ -1328,6 +1400,17 @@ class DownloadManagerApp:
     EXTENSION_PORT = 8765   # منفذ محلي بس (127.0.0.1) — الإضافة بتكلم البرنامج منه
     # اسم مستخدم ويندوز بتاع النسخة دي — عشان كل مستخدم على نفس الجهاز يعرف نسخته
     _instance_user = _this_user()
+
+    @classmethod
+    def _instance_id(cls):
+        """معرّف مبهم للنسخة بدل اسم المستخدم اللي كان بيطلع في /ping.
+        الغرض الوحيد: نعرف اللي بيرد نسخة نفس المستخدم ولا مستخدم تاني على نفس
+        الجهاز (كل مستخدم ليه نسخته). إحنا هاش مش الاسم، و/ping نفسه بقى مش
+        متاح لصفحات الويب أصلاً."""
+        try:
+            return hashlib.sha256((cls._instance_user or "").encode("utf-8")).hexdigest()[:12]
+        except Exception:
+            return ""
 
     def _session_is_active(self):
         """هل جلسة ويندوز دي هي الظاهرة على الشاشة دلوقتي؟
@@ -1351,15 +1434,94 @@ class DownloadManagerApp:
         except Exception:
             return True
 
-    def _api_auth_ok(self, handler):
-        """من غير كود ربط خلاص (زي 3.9): الطلب لازم ييجي من إضافة متصفح (أو من
-        أداة محلية على نفس الجهاز من غير Origin). أي صفحة ويب عادية بتبعت
-        Origin بموقعها فبتترفض.
+    def _rate_state(self):
+        """عدّادات الحد والعقوبة. بتتبني عند أول استخدام عشان الاختبارات
+        والأجسام البديلة تشتغل من غير تهيئة زيادة."""
+        if getattr(self, "_rate_buckets", None) is None:
+            self._rate_buckets = {}
+        if getattr(self, "_reject_log", None) is None:
+            self._reject_log = {}
+        if getattr(self, "_penalty_until", None) is None:
+            self._penalty_until = {}
+        if getattr(self, "_penalty_level", None) is None:
+            self._penalty_level = {}
+        if getattr(self, "_rate_lock", None) is None:
+            self._rate_lock = threading.Lock()
+        return self._rate_buckets, self._reject_log, self._penalty_until, self._penalty_level
+
+    def _source_key(self, handler):
+        """مين اللي بيبعت: الأصل (Origin) لو موجود، وإلا اتصال محلي.
+        كل مصدر ليه عدّاده، فموقع مش بيتقدر ياكل ميزانية غيره."""
+        try:
+            origin = (handler.headers.get("Origin") or "").strip().lower()
+        except Exception:
+            origin = ""
+        if origin:
+            return "origin:" + origin[:120]
+        try:
+            addr = handler.client_address[0] if getattr(handler, "client_address", None) else ""
+        except Exception:
+            addr = ""
+        return "local:" + (addr or "127.0.0.1")
+
+    def _penalize_locked(self, source, now):
+        """عقوبة تصاعدية لمصدر بيكرر الرفض (لازم الـ lock ماسك)."""
+        level = self._penalty_level.get(source, 0) + 1
+        delay = min(PENALTY_BASE * (2 ** (level - 1)), PENALTY_MAX)
+        self._penalty_level[source] = level
+        self._penalty_until[source] = now + delay
+        return delay
+
+    def _note_reject(self, source):
+        """طلب اترفض (أصل غلط أو توكن غلط): مش بياخد من ميزانية المسار،
+        بس بيتحسب على المصدر، ولو كترت رفوضه بيتحبس شوية."""
+        if not source:
+            return
+        now = time.time()
+        buckets, rejects, until, _levels = self._rate_state()
+        with self._rate_lock:
+            hits = [t for t in rejects.get(source, []) if now - t < RATE_WINDOW]
+            hits.append(now)
+            rejects[source] = hits
+            if len(hits) >= REJECT_FREE:
+                self._penalize_locked(source, now)
+
+    def _rate_ok(self, bucket="other", source="local"):
+        """حد المعدّل لكل مسار ولكل مصدر. بيرجع False لو تجاوز، أو لو المصدر
+        محبوس بعقوبة. الطلبات المرفوضة ما بتوصلش هنا أصلاً (شوف _note_reject)."""
+        now = time.time()
+        source = source or "local"
+        buckets, rejects, until, _levels = self._rate_state()
+        with self._rate_lock:
+            if until.get(source, 0.0) > now:
+                return False
+            key = (bucket, source)
+            hits = [t for t in buckets.get(key, []) if now - t < RATE_WINDOW]
+            limit = RATE_LIMITS.get(bucket, RATE_DEFAULT_LIMIT)
+            if len(hits) >= limit:
+                # تجاوز حد المسار: بنرفض المسار ده بس. العقوبة التصاعدية
+                # مخصصة لمصدر بيكرر الرفض (أصل/توكن غلط)، مش لمسار وصل حده.
+                buckets[key] = hits
+                return False
+            hits.append(now)
+            buckets[key] = hits
+            # تنظيف بسيط عشان القواميس ما تكبرش لو حد لف بمنافذ/أصول كتير
+            if len(buckets) > 200:
+                for k in [k for k, v in buckets.items()
+                          if not v or now - v[-1] > RATE_WINDOW]:
+                    buckets.pop(k, None)
+            if len(rejects) > 200:
+                for k in [k for k, v in rejects.items()
+                          if not v or now - v[-1] > RATE_WINDOW]:
+                    rejects.pop(k, None)
+            return True
+
+    def _api_origin_ok(self, handler):
+        """الطلب لازم ييجي من إضافة متصفح (أو من أداة محلية من غير Origin).
+        أي صفحة ويب عادية بتبعت Origin بموقعها فبتترفض.
         + فحص Host: موقع بيعمل DNS rebinding بيوصل لـ 127.0.0.1 باسم دومين،
           فبنرفض أي Host مش 127.0.0.1 أو localhost على المنفذ بتاعنا."""
         try:
-            if not self._rate_ok():
-                return False
             host = (handler.headers.get("Host") or "").strip().lower()
             if host:
                 allowed_hosts = ("127.0.0.1:%d" % self.EXTENSION_PORT,
@@ -1376,6 +1538,97 @@ class DownloadManagerApp:
             return site in ("", "none")
         except Exception:
             return False
+
+    def _token_ok(self, handler):
+        """توكن محلي بأول استخدام (trust on first use):
+        - لسه ما فيش توكن محفوظ؟ أول توكن يوصل بيتحفظ وبعد كده هو الوحيد المقبول.
+        - في توكن محفوظ؟ أي توكن تاني (أو طلب من غيره) بيترفض.
+        - /ping مش بيستخدم الدالة دي، فالإضافة تقدر تسأل "البرنامج شغال؟" دايماً."""
+        try:
+            sent = (handler.headers.get(TOKEN_HEADER) or "").strip()
+        except Exception:
+            sent = ""
+        stored = getattr(self, "_api_token", None)
+        if not stored:
+            if sent:
+                self._set_api_token(sent)
+            return True
+        return bool(sent) and hmac.compare_digest(sent, stored)
+
+    def _set_api_token(self, token):
+        """يحفظ توكن الربط (أول توكن نشوفه) في ملف الحالة."""
+        token = (token or "").strip()
+        if not token:
+            return
+        self._api_token = token
+        try:
+            self._save_window_state()
+        except Exception:
+            pass
+
+    def _reset_binding(self):
+        """إعادة ضبط الربط: بيمسح التوكن المحفوظ، فأول طلب جديد من الإضافة
+        بيربط من جديد. بيستخدم لو الإضافة اتشالت واتثبتت تاني."""
+        self._api_token = None
+        try:
+            self._save_window_state()
+        except Exception:
+            pass
+        try:
+            messagebox.showinfo(
+                "Mini IDM",
+                _t("تم مسح الربط. أول طلب جديد من إضافة المتصفح هيربط من جديد."))
+        except Exception:
+            pass
+
+    def _api_auth_ok(self, handler, bucket="other", source=None):
+        """الفحص الكامل للمسارات المحمية: الأصل + التوكن + حد المعدّل.
+        رفض الأصل أو التوكن ما بياكلش من ميزانية المسار (S1/S2)."""
+        try:
+            src = source or self._source_key(handler)
+            if not self._api_origin_ok(handler):
+                self._deny = "origin"
+                self._note_reject(src)
+                return False
+            if not self._token_ok(handler):
+                self._deny = "token"
+                self._note_reject(src)
+                return False
+            if not self._rate_ok(bucket, src):
+                self._deny = "rate"
+                return False
+            self._deny = ""
+            return True
+        except Exception:
+            self._deny = "token"
+            return False
+
+    def _api_open_ok(self, handler, bucket="ping"):
+        """/ping: نفس فحص الأصل والـ Host، من غير توكن (الإضافة بتسأل
+        "البرنامج شغال؟" قبل ما تعمل أي حاجة). وبياخد حد معدّل زي أي مسار."""
+        try:
+            src = self._source_key(handler)
+            if not self._api_origin_ok(handler):
+                self._deny = "origin"
+                self._note_reject(src)
+                return False
+            if not self._rate_ok(bucket, src):
+                self._deny = "rate"
+                return False
+            self._deny = ""
+            return True
+        except Exception:
+            self._deny = "origin"
+            return False
+
+    def _ip_is_internal(self, ip):
+        """هل العنوان IP داخلي/محجوز؟"""
+        try:
+            addr = ipaddress.ip_address(str(ip).strip("[]"))
+        except Exception:
+            return False        # مش عارفينه — مش هنرفض على العمي
+        return bool(addr.is_private or addr.is_loopback or addr.is_link_local
+                    or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
 
     @staticmethod
     def _url_is_internal(url):
@@ -1404,16 +1657,124 @@ class DownloadManagerApp:
                 return True
         return False
 
-    def _rate_ok(self):
-        """حد بسيط للطلبات: ما يزيدش عن 40 طلب في الدقيقة على السيرفر المحلي.
-        بيرجع False لو تجاوز، عشان أي إضافة أو سكربت بيلف في حلقة ما يغرقش البرنامج."""
-        now = time.time()
-        with self._rate_lock:
-            self._rate_hits = [t for t in self._rate_hits if now - t < 60]
-            if len(self._rate_hits) >= 40:
-                return False
-            self._rate_hits.append(now)
-            return True
+    def _peer_ip(self, resp):
+        """IP الجهاز اللي اتصلنا بيه فعلًا. ده اللي بيقفل ثغرة DNS rebinding:
+        الفحص قبل الطلب بيحل الاسم، والاسم ممكن ينقلب بعد الفحص (TOCTOU)،
+        فبنشوف العنوان الحقيقي للاتصال المفتوح."""
+        # requests / urllib3
+        try:
+            conn = getattr(getattr(resp, "raw", None), "_connection", None)
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                return sock.getpeername()[0]
+        except Exception:
+            pass
+        try:
+            return resp.raw._fp.fp.raw._sock.getpeername()[0]
+        except Exception:
+            pass
+        # curl_cffi
+        try:
+            from curl_cffi import CurlInfo
+            ip = resp.curl.getinfo(CurlInfo.PRIMARY_IP)
+            if isinstance(ip, bytes):
+                ip = ip.decode("ascii", "ignore")
+            return ip or None
+        except Exception:
+            pass
+        return None
+
+    def _make_session(self, job=None, force_cffi=False):
+        """جلسة HTTP للمهمة: curl_cffi لو الموقع رفض البصمة العادية، وإلا requests."""
+        use_cffi = force_cffi or bool(job and job.get("_use_cffi"))
+        if use_cffi and _cffi_requests is not None:
+            try:
+                return _cffi_requests.Session(impersonate=IMPERSONATE_TARGET)
+            except Exception:
+                pass
+        return requests.Session()
+
+    def _safe_request(self, method, url, headers=None, stream=False, timeout=20,
+                      session=None, allow_impersonate=False, job=None):
+        """طلب واحد آمن: بيرفض العناوين الداخلية، بيمشي ورا التحويلات بنفسه
+        (بحد أقصى MAX_REDIRECTS) وبيفحص كل عنوان جديد، وبعد كل اتصال بيتأكد
+        إن IP اللي اتصلنا بيه مش داخلي (DNS rebinding بعد الفحص).
+
+        allow_impersonate: لو الطلب اترفض ببصمة requests، جرّب تاني بـ curl_cffi
+        (بصمة كروم حقيقية) وعلّم المهمة إنها تكمل على نفس المحرك."""
+        hdrs = dict(headers or {})
+        hdrs.setdefault("User-Agent", NEUTRAL_UA)
+        sess = session or self._make_session(job)
+        current = url
+        tried_impersonate = False
+        for hop in range(MAX_REDIRECTS + 1):
+            low = current.lower()
+            if not low.startswith(("http://", "https://")):
+                raise RuntimeError(_t("رابط غير صالح", raw=True))
+            if self._url_is_internal(current):
+                raise RuntimeError(_t(
+                    "الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
+                    "لأسباب أمان", raw=True))
+            # بنطلب دايمًا stream=True عشان الاتصال يفضل مفتوح ونقدر نعرف IP
+            # الجهاز اللي اتصلنا بيه فعلًا؛ لو المستدعي مش عايز ستريم بنقرا
+            # الجسم بعد الفحص.
+            resp = sess.request(method, current, headers=hdrs, stream=True,
+                                timeout=timeout, allow_redirects=False)
+            ip = self._peer_ip(resp)
+            if ip and self._ip_is_internal(ip):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise RuntimeError(_t(
+                    "العنوان اللي الرابط بيوصل له داخلي — التحميل اتوقف "
+                    "لأسباب أمان", raw=True))
+            if allow_impersonate and not tried_impersonate and \
+                    resp.status_code in (403, 429, 503) and \
+                    _cffi_requests is not None and not (job and job.get("_use_cffi")):
+                # الموقع بيرفض بصمة requests — بنجرّب بصمة كروم حقيقية
+                tried_impersonate = True
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                alt = self._make_session(force_cffi=True)
+                try:
+                    resp2 = self._safe_request(method, current, headers=hdrs,
+                                               stream=True, timeout=timeout,
+                                               session=alt, job=job)
+                except Exception:
+                    raise
+                if resp2.status_code < 400:
+                    if job is not None:
+                        job["_use_cffi"] = True
+                    return resp2
+                try:
+                    resp2.close()
+                except Exception:
+                    pass
+                # مش نافع برضه — نكمّل بالرد الأصلي زي ما هو
+                resp = sess.request(method, current, headers=hdrs, stream=stream,
+                                    timeout=timeout, allow_redirects=False)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location")
+                       or resp.headers.get("Location") or "").strip()
+                if not loc:
+                    return resp
+                nxt = urllib.parse.urljoin(current, loc)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                current = nxt
+                continue
+            if not stream:
+                try:
+                    resp.content          # نقرا الجسم ونفك الاتصال
+                except Exception:
+                    pass
+            return resp
+        raise RuntimeError(_t("تحويلات كتير على الرابط — التحميل اتوقف", raw=True))
 
     def _start_extension_listener(self):
         """سيرفر محلي صغير: الإضافة بتبعت رابط فيديو/ملف فيتضاف للطابور.
@@ -1422,15 +1783,20 @@ class DownloadManagerApp:
         app = self
 
         class _ExtensionHandler(http.server.BaseHTTPRequestHandler):
+            # HTTP/1.1 عشان keep-alive (الإضافة بتعمل كذا طلب ورا بعض)
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *args):
                 pass
 
-            def _send_json(self, data, code=200):
+            def _send_json(self, data, code=200, cors=True):
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    # الرد المرفوض من غير CORS: صفحة الويب ما تقراش حتى نص الخطأ
+                    if cors:
+                        self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -1441,32 +1807,52 @@ class DownloadManagerApp:
                 # طلب تحقق CORS: أي صفحة ويب بتبعت طلب للبرنامج بهيدر كود الربط
                 # المتصفح بيسأل الأول بهذا الطلب. لو مردّناش عليه الطلب كله بيفشل،
                 # فالرد هنا ضروري حتى لو الطلبات بتيجي من الـ background أصلًا.
+                # Access-Control-Allow-Private-Network ضروري في كروم الجديد:
+                # من غيره كروم بيرفض أي preflight لـ 127.0.0.1 (Local Network Access)
                 self.send_response(204)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "X-MiniIDM-Token, Content-Type")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Max-Age", "600")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
+
+            def _deny_json(self, extra=None):
+                """رد الرفض: 403 لأصل غلط، 401 لتوكن غلط، 429 لحد معدّل.
+                وبنشيل CORS من الرد المرفوض عشان صفحة الويب ما تقراش حتى نصه."""
+                code = {"origin": 403, "token": 401, "rate": 429}.get(
+                    getattr(app, "_deny", "token"), 401)
+                data = {"ok": False}
+                if code == 401:
+                    data["need_token"] = True
+                if code == 429:
+                    data["message"] = _t("طلبات كتير — استنى شوية وجرّب تاني", raw=True)
+                if extra:
+                    data.update(extra)
+                self._send_json(data, code, cors=False)
 
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/ping":
-                    # /ping مفتوح (الإضافة بتسأل لو البرنامج شغال) لكن بحد معدّل
-                    if not app._rate_ok():
-                        self._send_json({"ok": False, "message": _t("طلبات كتير — استنى شوية وجرّب تاني", raw=True)}, 429)
+                    # /ping من غير توكن (الإضافة بتسأل "البرنامج شغال؟")، لكن
+                    # بنفس فحص الـ Host والأصل بتاع باقي المسارات، ومفيش أي
+                    # بيانات عن المستخدم في الرد (S1).
+                    if not app._api_open_ok(self, "ping"):
+                        self._deny_json()
                         return
                     self._send_json({"ok": True, "app": "Mini IDM",
-                                     "user": app._instance_user})
+                                     "instance": app._instance_id()})
                     return
                 if parsed.path == "/check":
-                    if not app._api_auth_ok(self):
-                        self._send_json({"ok": False, "need_token": True}, 401)
+                    if not app._api_auth_ok(self, "check"):
+                        self._deny_json()
                         return
                     self._send_json({"ok": True, "app": "Mini IDM"})
                     return
-                if parsed.path in ("/add", "/open") and not app._api_auth_ok(self):
-                    self._send_json({"ok": False, "need_token": True,
-                                     "message": "unauthorized"}, 401)
+                if parsed.path in ("/add", "/open") and not app._api_auth_ok(
+                        self, "add" if parsed.path == "/add" else "open"):
+                    self._deny_json({"message": "unauthorized"})
                     return
                 if parsed.path == "/add":
                     q = urllib.parse.parse_qs(parsed.query)
@@ -1477,7 +1863,12 @@ class DownloadManagerApp:
                     self._send_json({"ok": ok, "message": msg})
                     return
                 if parsed.path == "/show":
-                    # نسخة تانية من البرنامج بتحاول تفتح: نجيب النافذة لقدام ونفضل شغالين
+                    # نسخة تانية من البرنامج بتحاول تفتح: نجيب النافذة لقدام ونفضل شغالين.
+                    # بقت بفحص الأصل زي /ping: أي موقع يقدر يرفع النافذة فوق المستخدم ده إزعاج.
+                    # ومن غير توكن، عشان نسخة تانية من نفس البرنامج تقدر تناديها.
+                    if not app._api_open_ok(self, "show"):
+                        self._deny_json()
+                        return
                     app._show_window()
                     self._send_json({"ok": True, "app": "Mini IDM"})
                     return
@@ -1843,7 +2234,8 @@ class DownloadManagerApp:
         for url in self.FFMPEG_URLS:
             try:
                 self.update_status(_t("جاري تنزيل ffmpeg... 0%"), 0)
-                with requests.get(url, stream=True, timeout=30) as r:
+                r = self._safe_request("GET", url, stream=True, timeout=30)
+                try:
                     r.raise_for_status()
                     total = int(r.headers.get("content-length") or 0)
                     done = 0
@@ -1856,6 +2248,11 @@ class DownloadManagerApp:
                             if total:
                                 pct = done * 100 // total
                                 self.update_status(_t("جاري تنزيل ffmpeg... {pct}%", pct=pct), pct)
+                finally:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
                 self.update_status(_t("جاري فك الضغط..."), 95)
                 with zipfile.ZipFile(tmp_zip) as z:
                     member = None
@@ -1910,6 +2307,7 @@ class DownloadManagerApp:
                 "parts": self._parts_value,
                 "speed_limit": self._speed_limit,
                 "language": _LANG,
+                "api_token": getattr(self, "_api_token", None),
             }
         except Exception:
             return
@@ -1921,6 +2319,9 @@ class DownloadManagerApp:
             return
         if saved.get("preferred_browser"):
             self._preferred_browser = saved["preferred_browser"]
+        if saved.get("api_token"):
+            # توكن الربط مع الإضافة (اتحفظ أول مرة من أول طلب جا من الإضافة)
+            self._api_token = str(saved["api_token"]).strip() or None
         try:
             lim = int(saved.get("speed_limit") or 0)
             if lim in (0, 1048576, 2097152, 5242880, 10485760):
@@ -2123,6 +2524,7 @@ class DownloadManagerApp:
         أو (None, None) لو فشل الجلب — وأعلى جودة أول واحدة في القايمة."""
         try:
             ydl_opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+            ydl_opts.update(_ytdlp_impersonate())
             info = None
             _last = None
             for _browser in _cookie_candidates(self._preferred_browser):
@@ -2379,6 +2781,11 @@ class DownloadManagerApp:
 
     def _download_media(self, job):
         url = job["url"]
+        # مسار الفيديو مش بيمر على _safe_request، فبنفحص العنوان هنا بنفس القواعد
+        if self._url_is_internal(url):
+            raise RuntimeError(_t(
+                "الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
+                "لأسباب أمان", raw=True))
         selected_label = job["quality"]
         format_code = job["format_code"]
         ffmpeg_path = _find_ffmpeg()
@@ -2466,6 +2873,7 @@ class DownloadManagerApp:
                     },
                     "quiet": True,
                 }
+                ydl_opts.update(_ytdlp_impersonate())
                 _run_download(ydl_opts)
             else:
                 # مفيش ffmpeg: جرّب النسخة الجاهزة (صوت+صورة في ملف واحد) بدون دمج
@@ -2488,6 +2896,7 @@ class DownloadManagerApp:
                     "playlist_items": "1",
                     "quiet": True,
                 }
+                ydl_opts.update(_ytdlp_impersonate())
                 try:
                     _run_download(ydl_opts)
                 except _Paused:
@@ -2675,22 +3084,28 @@ class DownloadManagerApp:
         return name or "downloaded_file"
 
     # ===== محرك التحميل المباشر (2.5) =====
-    def _head_or_probe(self, url, hdrs=None):
+    def _head_or_probe(self, url, hdrs=None, job=None):
         """HEAD عادي؛ لو الموقع رفضه نجرب طلب صغير بـ Range.
         وبعض المواقع بتكذب في Content-Length بتاع HEAD (مثال حقيقي:
         raw.githubusercontent بيرجّع 2063 والملف الحقيقي 4777)، فبنتأكد
-        بـ Range 0-0 وناخد الرقم الحقيقي من Content-Range."""
+        بـ Range 0-0 وناخد الرقم الحقيقي من Content-Range.
+
+        كل الطلبات بتمشي على _safe_request: مفيش عنوان داخلي، وكل تحويلة
+        بتتفحص لوحدها، وIP اللي اتصلنا بيه بيتفحص بعد الاتصال."""
         hdrs = dict(hdrs or {})
         head = None
         try:
-            h = requests.head(url, allow_redirects=True, timeout=20, headers=hdrs)
+            h = self._safe_request("HEAD", url, headers=hdrs, timeout=20,
+                                   allow_impersonate=True, job=job)
             if h.status_code < 400:
                 head = h
         except Exception:
             head = None
         try:
-            probe = requests.get(url, headers=dict(hdrs, **{"Range": "bytes=0-0"}),
-                                 stream=True, timeout=20)
+            probe = self._safe_request("GET", url,
+                                       headers=dict(hdrs, **{"Range": "bytes=0-0"}),
+                                       stream=True, timeout=20,
+                                       allow_impersonate=True, job=job)
             real_total = 0
             if probe.status_code == 206:
                 m = re.search(r"/(\d+)\s*$",
@@ -2715,8 +3130,10 @@ class DownloadManagerApp:
             pass
         if head is not None:
             return head
-        return requests.get(url, headers=dict(hdrs, **{"Range": "bytes=0-0"}),
-                            stream=True, timeout=20)
+        return self._safe_request("GET", url,
+                                  headers=dict(hdrs, **{"Range": "bytes=0-0"}),
+                                  stream=True, timeout=20,
+                                  allow_impersonate=True, job=job)
 
     @staticmethod
     def _fmt_eta(seconds):
@@ -2826,7 +3243,8 @@ class DownloadManagerApp:
     def _resolve_from_html(self, url, hdrs=None):
         """لو اللينك صفحة ويب، بندور جواها على لينك الملف الحقيقي ونرجّعه."""
         try:
-            r = requests.get(url, headers=dict(hdrs or {}), timeout=20)
+            r = self._safe_request("GET", url, headers=dict(hdrs or {}), timeout=20,
+                                   allow_impersonate=True)
             html = r.text[:500000]
             base = r.url
         except Exception:
@@ -2898,10 +3316,16 @@ class DownloadManagerApp:
             num_threads = self._parts_count()
         url = job["url"]
         job["_conn_note"] = ""
+        # فحص تاني للعنوان لحظة بدء التحميل مش وقت الإضافة بس: الاسم ممكن
+        # يكون اتغيّر بينهم (DNS rebinding).
+        if self._url_is_internal(url):
+            raise RuntimeError(_t(
+                "الرابط ده على الشبكة الداخلية — البرنامج مش بينزّل منه "
+                "لأسباب أمان", raw=True))
         hdrs = dict(job.get("headers") or {})
         hdrs.setdefault("User-Agent", BROWSER_UA)
         hdrs.setdefault("Accept", "*/*")
-        head = self._head_or_probe(url, hdrs)
+        head = self._head_or_probe(url, hdrs, job=job)
         code = int(getattr(head, "status_code", 200) or 200)
         if code in (401, 403, 429, 503):
             host = urllib.parse.urlparse(url).netloc or url
@@ -2919,8 +3343,9 @@ class DownloadManagerApp:
         filename = self._direct_filename(url, head)
         if self._junk_name(filename):
             try:
-                probe = requests.get(url, headers=dict(hdrs, **{"Range": "bytes=0-0"}),
-                                     stream=True, timeout=15)
+                probe = self._safe_request("GET", url,
+                                           headers=dict(hdrs, **{"Range": "bytes=0-0"}),
+                                           stream=True, timeout=15, job=job)
                 better = self._direct_filename(url, probe)
                 probe.close()
                 if not self._junk_name(better):
@@ -2965,7 +3390,7 @@ class DownloadManagerApp:
                                       total, num_threads)
         except (_Paused, _Aborted):
             raise
-        except (requests.exceptions.RequestException, RuntimeError) as e:
+        except (RuntimeError,) + NETWORK_ERRORS as e:
             # لو التحميل المتعدد فشل (الموقع بيرفض اتصالات كتير، أو مش بيدعم
             # Range فعلًا)، بنجرب اتصال واحد من الأول بدل ما نرمي فشل للمستخدم.
             self._set_job_status(job, "التحميل المتعدد فشل — بحاول باتصال واحد")
@@ -2988,7 +3413,7 @@ class DownloadManagerApp:
         if total and start_from >= total:
             self._finish_part_file(job, filepath, part_path, part_path + ".json", total)
             return
-        sess = requests.Session()
+        sess = self._make_session(job)
         done = start_from
         job["_speed"] = {"t0": time.time(), "b0": done, "ui": 0.0}
         window = {"bytes": 0, "t": time.time()}
@@ -2998,10 +3423,14 @@ class DownloadManagerApp:
             if done:
                 h["Range"] = f"bytes={done}-"
             try:
-                resp = sess.get(job["url"], headers=h, stream=True, timeout=20)
+                resp = self._safe_request("GET", job["url"], headers=h,
+                                          stream=True, timeout=20, session=sess,
+                                          job=job)
                 if done and resp.status_code != 206:
                     done = 0
-                    resp = sess.get(job["url"], headers=hdrs, stream=True, timeout=20)
+                    resp = self._safe_request("GET", job["url"], headers=hdrs,
+                                              stream=True, timeout=20, session=sess,
+                                              job=job)
                 resp.raise_for_status()
                 total = total or int(resp.headers.get("content-length") or 0)
                 try:
@@ -3020,7 +3449,7 @@ class DownloadManagerApp:
                 break
             except _Paused:
                 raise
-            except (requests.exceptions.RequestException, OSError) as e:
+            except NETWORK_ERRORS as e:
                 if attempt >= tries or job["pause_event"].is_set():
                     raise
                 self._set_job_status(
@@ -3139,7 +3568,7 @@ class DownloadManagerApp:
             return seg
 
         def worker():
-            sess = requests.Session()
+            sess = self._make_session(job)
             try:
                 while True:
                     with lock:
@@ -3160,10 +3589,10 @@ class DownloadManagerApp:
                     attempt = 0
                     while True:
                         try:
-                            resp = sess.get(
-                                job["url"],
+                            resp = self._safe_request(
+                                "GET", job["url"],
                                 headers=dict(hdrs, **{"Range": f"bytes={pos}-{end_byte}"}),
-                                stream=True, timeout=20)
+                                stream=True, timeout=20, session=sess, job=job)
                             if resp.status_code != 206:
                                 code = resp.status_code
                                 resp.close()
@@ -3348,9 +3777,9 @@ def _already_running():
         _data = json.loads(body.decode("utf-8", "replace"))
     except Exception:
         _data = {}
-    _me = _this_user()
-    _other = _data.get("user") or ""
-    if _me and _other and _me.lower() != _other.lower():
+    _me = DownloadManagerApp._instance_id()
+    _other = _data.get("instance") or ""
+    if _me and _other and _me != _other:
         return False
     try:
         urllib.request.urlopen("http://127.0.0.1:%d/show" % DownloadManagerApp.EXTENSION_PORT,

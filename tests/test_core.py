@@ -113,11 +113,18 @@ class TestApiAuth(unittest.TestCase):
             self.headers = headers
 
     def setUp(self):
-        # النسخة دي بتفحص منطق الـ Origin بس، فبنستغنى عن فحص المعدّل والمنفذ
+        # النسخة دي بتفحص منطق الأصل والتوكن بس، فبنستغنى عن فحص المعدّل والمنفذ
+        D = app.DownloadManagerApp
         self.fake = type("F", (), {
-            "_api_auth_ok": app.DownloadManagerApp._api_auth_ok,
-            "_rate_ok": lambda self: True,
-            "EXTENSION_PORT": app.DownloadManagerApp.EXTENSION_PORT,
+            "_api_auth_ok": D._api_auth_ok,
+            "_api_origin_ok": D._api_origin_ok,
+            "_token_ok": D._token_ok,
+            "_source_key": D._source_key,
+            "_set_api_token": lambda self, t: setattr(self, "_api_token", t),
+            "_note_reject": lambda self, src: None,
+            "_rate_ok": lambda self, bucket="other", source="local": True,
+            "_api_token": None,
+            "EXTENSION_PORT": D.EXTENSION_PORT,
         })()
 
     def check(self, path, headers):
@@ -148,10 +155,19 @@ class TestApiAuth(unittest.TestCase):
         self.assertTrue(self.check("/add?url=x", {"Sec-Fetch-Site": "none",
                                                   "Origin": "chrome-extension://abc"}))
 
-    def test_token_no_longer_required(self):
-        # وجود توكن أو غيابه ما بيفرقش خلاص — الشرط الوحيد هو الـ Origin
-        self.assertTrue(self.check("/add?url=x", {"Origin": "chrome-extension://abc",
-                                                  "X-MiniIDM-Token": "whatever"}))
+    def test_token_pairs_on_first_use(self):
+        """توكن محلي بأول استخدام (3.14.2): أول توكن يتقبل ويتحفظ، وبعد كده
+        أي توكن تاني (أو طلب من غيره) بيترفض."""
+        ext = {"Origin": "chrome-extension://abc"}
+        # لسه ما فيش توكن محفوظ: أي توكن يتقبل ويتحفظ
+        self.assertTrue(self.check("/add?url=x", dict(ext, **{"X-MiniIDM-Token": "tok-1"})))
+        self.assertEqual(self.fake._api_token, "tok-1")
+        # نفس التوكن: مقبول
+        self.assertTrue(self.check("/add?url=x", dict(ext, **{"X-MiniIDM-Token": "tok-1"})))
+        # توكن تاني: مرفوض
+        self.assertFalse(self.check("/add?url=x", dict(ext, **{"X-MiniIDM-Token": "tok-2"})))
+        # من غير توكن بعد الربط: مرفوض
+        self.assertFalse(self.check("/add?url=x", ext))
 
 
 class TestAdaptiveConnections(unittest.TestCase):
@@ -689,6 +705,11 @@ class TestDirectDownloadRules(unittest.TestCase):
         import tempfile
         self.tmp = tempfile.mkdtemp(prefix="miniidm-test-")
         self.fake = _FakeApp(self.tmp)
+        # الاختبارات دي بتشتغل على سيرفر محلي (127.0.0.1)، والبرنامج بيرفض
+        # العناوين الداخلية في الوضع العادي. حماية العناوين متغطية في TestSecurity
+        # وفي اختبارات التحويلات/التثبيت تحت.
+        self.fake._url_is_internal = lambda url: False
+        self.fake._ip_is_internal = lambda ip: False
 
     def tearDown(self):
         import shutil
@@ -795,7 +816,8 @@ class TestDirectDownloadRules(unittest.TestCase):
         r = mock.Mock()
         r.text = html
         r.url = "https://example.com/page"
-        with mock.patch.object(app.requests, "get", return_value=r):
+        r.status_code = 200
+        with mock.patch.object(app.requests.Session, "request", return_value=r):
             self.assertIsNone(self.fake._resolve_from_html("https://example.com/page"))
 
     def test_resolve_from_html_refuses_ambiguous_pages(self):
@@ -804,7 +826,8 @@ class TestDirectDownloadRules(unittest.TestCase):
         r = mock.Mock()
         r.text = html
         r.url = "https://example.com/page"
-        with mock.patch.object(app.requests, "get", return_value=r):
+        r.status_code = 200
+        with mock.patch.object(app.requests.Session, "request", return_value=r):
             self.assertIsNone(self.fake._resolve_from_html("https://example.com/page"))
 
     def test_resolve_from_html_picks_the_only_file(self):
@@ -813,7 +836,8 @@ class TestDirectDownloadRules(unittest.TestCase):
         r = mock.Mock()
         r.text = html
         r.url = "https://example.com/page"
-        with mock.patch.object(app.requests, "get", return_value=r):
+        r.status_code = 200
+        with mock.patch.object(app.requests.Session, "request", return_value=r):
             got = self.fake._resolve_from_html("https://example.com/page")
         self.assertEqual(got, "https://example.com/files/movie.mp4")
 
@@ -825,6 +849,10 @@ class TestResilience(unittest.TestCase):
         import tempfile
         self.tmp = tempfile.mkdtemp(prefix="miniidm-res-")
         self.fake = _FakeApp(self.tmp)
+        # نفس سبب TestDirectDownloadRules: سيرفر محلي، وفحص الشبكة الداخلية
+        # متغطي في مكانه.
+        self.fake._url_is_internal = lambda url: False
+        self.fake._ip_is_internal = lambda ip: False
 
     def tearDown(self):
         import shutil
