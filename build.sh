@@ -45,9 +45,9 @@ echo ""
 echo "============================================"
 echo " Step 2: Installing PyInstaller + libraries..."
 echo "============================================"
-if ! python3 -m pip install --upgrade pyinstaller requests yt-dlp; then
+if ! python3 -m pip install --upgrade pyinstaller -r "$(dirname "$0")/requirements.txt"; then
   echo "Retrying with --break-system-packages (Debian/Ubuntu)..."
-  python3 -m pip install --upgrade --break-system-packages pyinstaller requests yt-dlp
+  python3 -m pip install --upgrade --break-system-packages pyinstaller -r "$(dirname "$0")/requirements.txt"
 fi
 
 echo ""

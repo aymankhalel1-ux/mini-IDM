@@ -20,6 +20,17 @@ elif sys.platform == 'darwin':
 else:
     _hiddenimports = ['pystray._xorg']
 
+# curl_cffi اختياري (بصمة متصفح حقيقية). لو متثبت بنضمّه هو والمكتبة
+# الثنائية بتاعته (libcurl) جوه الـ exe، عشان البرنامج يلاقيه وهو شغال.
+_extra_binaries = []
+try:
+    import curl_cffi  # noqa: F401
+    _hiddenimports.append('curl_cffi')
+    from PyInstaller.utils.hooks import collect_dynamic_libs
+    _extra_binaries = collect_dynamic_libs('curl_cffi')
+except Exception:
+    pass
+
 # Bundle ffmpeg if present: ffmpeg.exe on Windows, ffmpeg on Linux/macOS
 ffmpeg_binaries = []
 for _ffmpeg_name in ('ffmpeg.exe', 'ffmpeg'):
@@ -30,7 +41,7 @@ for _ffmpeg_name in ('ffmpeg.exe', 'ffmpeg'):
 a = Analysis(
     ['downloader.py'],
     pathex=[],
-    binaries=ffmpeg_binaries,
+    binaries=ffmpeg_binaries + _extra_binaries,
     datas=[],
     hiddenimports=_hiddenimports,
     hookspath=[],

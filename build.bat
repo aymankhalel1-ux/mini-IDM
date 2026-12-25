@@ -33,7 +33,8 @@ echo.
 echo ============================================
 echo  Step 2: Installing PyInstaller + libraries...
 echo ============================================
-py -m pip install --upgrade pyinstaller requests yt-dlp pystray pillow
+py -m pip install --upgrade pyinstaller
+py -m pip install --upgrade -r "%~dp0requirements.txt"
 if errorlevel 1 (
   echo.
   echo pip could not install the packages.
