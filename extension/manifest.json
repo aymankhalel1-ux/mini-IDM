@@ -23,11 +23,9 @@
       "all_frames": false
     }
   ],
-  "description": "يبعت روابط التحميل لبرنامج Mini IDM على جهازك. الزرار بيظهر تلقائي على أي فيديو أو لينك تحميل في أي موقع، من غير كود ربط.",
+  "description": "يبعت روابط التحميل لبرنامج Mini IDM على جهازك بتوكن ربط محلي. الزرار بيظهر تلقائي على أي فيديو أو لينك تحميل في أي موقع.",
   "host_permissions": [
-    "http://127.0.0.1:8765/*",
-    "http://*/*",
-    "https://*/*"
+    "http://127.0.0.1:8765/*"
   ],
   "manifest_version": 3,
   "name": "Mini IDM — تحميل من المتصفح",
@@ -37,7 +35,7 @@
     "storage",
     "downloads"
   ],
-  "version": "2.9",
+  "version": "3.0",
   "icons": {
     "48": "icons/icon-48.png",
     "96": "icons/icon-96.png",

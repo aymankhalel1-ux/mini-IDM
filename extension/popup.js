@@ -4,7 +4,9 @@ const statusEl = document.getElementById("status");
 const resultEl = document.getElementById("result");
 
 async function apiFetch(path) {
-  return fetch(API + path);
+  // توكن الربط (3.0): بيتولد مرة واحدة ويتخزن، والبرنامج بيقبله أول مرة
+  const token = await miniidmToken();
+  return fetch(API + path, { headers: { "X-MiniIDM-Token": token } });
 }
 
 function setStatus(text, color) {
@@ -29,6 +31,10 @@ async function refresh() {
     if (res.ok) {
       setStatus("متصل بالبرنامج ✅", "#188038");
       try { await chrome.action.setBadgeText({ text: "" }); } catch (e) {}
+    } else if (res.status === 401) {
+      // توكن مش مطابق: البرنامج شغال بس مربوط بحاجة تانية
+      setStatus("الربط محتاج إعادة ضبط — من البرنامج: الملف ← إعادة ضبط الربط",
+                "#e37400");
     } else {
       setStatus("البرنامج شغال بس مش قادر أوصل له — جرّب تقفله وتفتحه تاني", "#e37400");
     }

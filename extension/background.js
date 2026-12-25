@@ -6,6 +6,8 @@
 // بالظبط (وفيديو: تختار الجودة الأول من القايمة). مفيش تحميل أوتوماتيك.
 // - البرنامج مقفول؟ المتصفح بيكمّل التحميل عادي من غير أي اعتراض.
 // - تحميل بدأته إضافة تانية (IDM مثلاً) مش بنعترضه.
+importScripts("token.js");
+
 (function () {
   const API = "http://127.0.0.1:8765";
   const FILE_EXTS = [".mp4", ".mp3", ".mkv", ".webm", ".avi", ".mov",
@@ -49,7 +51,15 @@
     return true;
   }
 
+  // كل طلب للبرنامج بياخد توكن الربط (3.0). البرنامج بيقبل أول توكن ويحفظه،
+  // وبيرفض أي توكن تاني — عشان مايبقاش أي سكربت محلي يقدر يتحكم فيه.
+  async function authHeaders() {
+    const token = await miniidmToken();
+    return { "X-MiniIDM-Token": token };
+  }
+
   async function appRunning() {
+    // /ping من غير توكن (بس البرنامج بيرفض طلبات صفحات الويب بـ Origin)
     try {
       const res = await fetch(API + "/ping", { signal: AbortSignal.timeout(2000) });
       const data = await res.json();
@@ -64,7 +74,8 @@
     // وفيديو → البرنامج يفتح نافذته وتختار الجودة وتدوس بدء.
     try {
       const res = await fetch(API + "/add?url=" + encodeURIComponent(url) +
-            "&ua=" + encodeURIComponent(navigator.userAgent));
+            "&ua=" + encodeURIComponent(navigator.userAgent),
+            { headers: await authHeaders() });
       const data = await res.json();
       return !!data.ok;
     } catch (e) {
@@ -79,7 +90,7 @@
     if (msg.path[0] !== "/") { sendResponse({ status: 0, ok: false, message: "" }); return; }
     (async () => {
       try {
-        const res = await fetch(API + msg.path);
+        const res = await fetch(API + msg.path, { headers: await authHeaders() });
         let data = {};
         try { data = await res.json(); } catch (e) {}
         sendResponse({ status: res.status, ok: !!data.ok, message: data.message || "" });
