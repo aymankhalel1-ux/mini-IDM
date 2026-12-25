@@ -1625,7 +1625,7 @@ def _adaptive_conns_step(state, conns, speed):
 # فمواقع بتحمي نفسها بفحص البصمة بترفض الطلب (w3.org رجّع 403، وHetzner قطع
 # الاتصال)، بينما نفس الطلب بـ UA صادق عدّى 206. فبقى الافتراضي UA محايد
 # بيقول الحقيقة، والبصمة الحقيقية بتيجي من curl_cffi لما يكون متثبت.
-APP_VERSION = "3.14.3"
+APP_VERSION = "3.14.4"
 NEUTRAL_UA = ("MiniIDM/%s (+https://github.com/aymankhalel1-ux/mini-IDM)"
               % APP_VERSION)
 # اسم قديم، لسه مستخدم في أماكن كتير — بيشاور على نفس القيمة

@@ -19,6 +19,13 @@ except ImportError:                                    # python -m unittest test
     from tests.test_core import app
 
 
+def _next_version():
+    """الإصدار اللي بعد إصدار البرنامج الحالي — بيتحسب وقت التشغيل عشان
+    الاختبارات تفضل صح بعد كل بَمب لإصدار جديد."""
+    parts = [int(x) for x in str(app.APP_VERSION).split(".")]
+    return ".".join(str(p) for p in parts[:-1] + [parts[-1] + 1])
+
+
 class _Resp:
     """رد HTTP وهمي — بنستخدمه بدل الشبكة."""
 
@@ -487,8 +494,11 @@ class TestUpdateWorker(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _newer(self, digest=True, body="", assets=None):
-        asset = _setup_asset("3.14.4")
-        release = _release("v3.14.4", assets=assets if assets is not None else [asset],
+        # الإصدار "الأحدث" بيتحسب من إصدار البرنامج الحالي، عشان الاختبار
+        # يفضل صح بعد كل بَمب لإصدار جديد.
+        nv = _next_version()
+        asset = _setup_asset(nv)
+        release = _release("v" + nv, assets=assets if assets is not None else [asset],
                            body=body)
         app._app_releases = lambda **kw: [release]
         app._asset_sha256 = lambda a, r=None, **kw: self.sha if digest else ""
@@ -554,7 +564,7 @@ class TestUpdateWorker(unittest.TestCase):
         self.assertEqual(self.app.statuses, [])
 
     def test_same_version_offers_nothing(self):
-        app._app_releases = lambda **kw: [_release("v3.14.3")]
+        app._app_releases = lambda **kw: [_release("v" + app.APP_VERSION)]
         app._download_installer = lambda *a, **k: self.fail("مافيش تحديث")
         self.app._app_update_worker(force=True)
         self.assertEqual(self.app.prompts, [])
@@ -562,7 +572,7 @@ class TestUpdateWorker(unittest.TestCase):
         self.assertTrue(any("أحدث" in s for s in self.app.statuses))
 
     def test_same_version_is_silent_when_automatic(self):
-        app._app_releases = lambda **kw: [_release("v3.14.3")]
+        app._app_releases = lambda **kw: [_release("v" + app.APP_VERSION)]
         self.app._app_update_worker(force=False)
         self.assertEqual(self.app.statuses, [])
 
@@ -576,7 +586,7 @@ class TestUpdateWorker(unittest.TestCase):
         self.assertTrue(any("أحدث" in s for s in self.app.statuses))
 
     def test_manual_check_says_up_to_date(self):
-        app._app_releases = lambda **kw: [_release("v3.14.3")]
+        app._app_releases = lambda **kw: [_release("v" + app.APP_VERSION)]
         self.app._app_update_worker(force=True)
         self.assertTrue(any("أحدث" in s for s in self.app.statuses))
 
@@ -600,8 +610,8 @@ class TestUpdateWorker(unittest.TestCase):
         with mock.patch.object(app.os, "name", "posix"):
             self.app._app_update_worker(force=True)
         self.assertEqual(len(self.app.offers), 1)
-        self.assertEqual(self.app.offers[0]["version"], "3.14.4")
-        self.assertIn("v3.14.4", self.app.offers[0]["page"])
+        self.assertEqual(self.app.offers[0]["version"], _next_version())
+        self.assertIn("v" + _next_version(), self.app.offers[0]["page"])
         self.assertEqual(self.app.prompts, [])
 
     def test_windows_downloads_verifies_then_asks(self):
