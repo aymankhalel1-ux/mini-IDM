@@ -56,6 +56,16 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertEqual(len(ident), 12)
         self.assertNotIn(app.DownloadManagerApp._instance_user or "x", ident)
 
+    def test_reset_binding_clears_the_token(self):
+        """إعادة ضبط الربط بتمسح التوكن، فأول توكن جديد يتربط من الأول."""
+        self.fake._api_token = "tok-old"
+        self.fake._reset_binding()
+        self.assertIsNone(self.fake._api_token)
+        # بعد الضبط: توكن جديد بيتقبل ويتحفظ
+        self.assertTrue(self.fake._token_ok(
+            _FakeHandler({"X-MiniIDM-Token": "tok-new"})))
+        self.assertEqual(self.fake._api_token, "tok-new")
+
     # ---------- حدود المعدّل ----------
     def test_rate_limit_is_per_path(self):
         for _ in range(app.RATE_LIMITS["add"]):
