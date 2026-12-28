@@ -30,7 +30,7 @@ async function refresh() {
   try {
     const res = await apiFetch("/check");
     if (res.ok) {
-      setStatus("متصل بالبرنامج ✅", "ok");
+      setStatus("متصل بالبرنامج", "ok");
       try { await chrome.action.setBadgeText({ text: "" }); } catch (e) {}
     } else if (res.status === 401) {
       // توكن مش مطابق: البرنامج شغال بس مربوط بحاجة تانية
@@ -54,7 +54,7 @@ document.getElementById("dl").addEventListener("click", async () => {
   try {
     const res = await apiFetch("/open?url=" + encodeURIComponent(tab.url));
     const data = await res.json();
-    resultEl.textContent = data.message || (data.ok ? "تم الإرسال إلى البرنامج ✅" : "تعذر الإرسال");
+    resultEl.textContent = data.message || (data.ok ? "تم الإرسال إلى البرنامج" : "تعذر الإرسال");
   } catch (e) {
     resultEl.textContent = "افتح برنامج Mini IDM الأول، وبعدين جرّب تاني";
   }
@@ -69,7 +69,7 @@ document.getElementById("inject").addEventListener("click", async () => {
   }
   try {
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-    resultEl.textContent = "الزرار اتضاف في الصفحة دي ✅";
+    resultEl.textContent = "الزرار اتضاف في الصفحة دي";
   } catch (e) {
     resultEl.textContent = "مش قادر أضيف الزرار في الصفحة دي";
   }

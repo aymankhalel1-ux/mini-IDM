@@ -15,7 +15,7 @@
 ; ============================================================
 
 #define MyAppName "Mini IDM"
-#define MyAppVersion "3.14.4"
+#define MyAppVersion "3.14.5"
 #define MyAppPublisher "Ayman Khalil"
 #define MyAppExeName "MiniIDM.exe"
 
