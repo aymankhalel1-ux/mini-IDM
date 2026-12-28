@@ -8,7 +8,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -251,6 +253,64 @@ class TestPickRelease(unittest.TestCase):
         picked = app._pick_release([_release("v3.14.4", body="ملاحظات")], "3.14.3")
         self.assertEqual(picked["notes"], "ملاحظات")
         self.assertIn("v3.14.4", picked["page"])
+
+    # ---- سياسة قناة التحديث: مستقر / تجريبي ----
+    def test_stable_channel_ignores_a_higher_prerelease(self):
+        """فيه إصدار مستقر: بناخد أعلى مستقر بس، وprerelease الأعلى منه بيتخطى."""
+        releases = [_release("v3.15.0", prerelease=True), _release("v3.14.4")]
+        picked = app._pick_release(releases, "3.14.3")
+        self.assertEqual(picked["version"], "3.14.4")
+        self.assertFalse(picked["prerelease"])
+        self.assertEqual(picked["channel"], "stable")
+
+    def test_prerelease_only_repo_still_updates(self):
+        """مفيش مستقر خالص: بنرجع لأعلى prerelease عشان التحديث ما يتعطّلش."""
+        releases = [_release("v3.15.0", prerelease=True),
+                    _release("v3.14.4", prerelease=True)]
+        picked = app._pick_release(releases, "3.14.3")
+        self.assertEqual(picked["version"], "3.15.0")
+        self.assertTrue(picked["prerelease"])
+        self.assertEqual(picked["channel"], "prerelease")
+
+    def test_prerelease_channel_takes_the_highest_of_both(self):
+        """«قناة تجريبية» مفعّلة: الأعلى من الاتنين حتى لو فيه مستقر."""
+        releases = [_release("v3.14.4"), _release("v3.15.0", prerelease=True)]
+        picked = app._pick_release(releases, "3.14.3", allow_prerelease=True)
+        self.assertEqual(picked["version"], "3.15.0")
+        self.assertTrue(picked["prerelease"])
+
+    def test_higher_prerelease_does_not_hide_the_lower_stable(self):
+        """الأعلى prerelease والأقل مستقر — والاتنين أحدث من الشغال:
+        الافتراضي بياخد المستقر الأقل، مش الـprerelease الأعلى."""
+        releases = [_release("v3.15.0", prerelease=True), _release("v3.14.4")]
+        picked = app._pick_release(releases, "3.14.3")
+        self.assertEqual(picked["version"], "3.14.4")
+        self.assertEqual(picked["tag"], "v3.14.4")
+
+    def test_higher_prerelease_never_wins_on_the_stable_channel(self):
+        """نفس الحالة بس الشغال هو المستقر نفسه: مفيش تحديث (مافيش downgrade
+        ولا ترقية لـprerelease من غير ما المستخدم يطلبها)."""
+        releases = [_release("v3.15.0", prerelease=True), _release("v3.14.4")]
+        self.assertEqual(app._pick_release(releases, "3.14.4"), {})
+        self.assertEqual(
+            app._pick_release(releases, "3.14.4", allow_prerelease=True)["version"],
+            "3.15.0")
+
+    def test_prerelease_channel_never_downgrades(self):
+        releases = [_release("v3.14.2", prerelease=True), _release("v3.14.4")]
+        self.assertEqual(app._pick_release(releases, "3.14.4", allow_prerelease=True), {})
+
+    def test_drafts_are_skipped_on_both_channels(self):
+        releases = [_release("v9.9.9", draft=True, prerelease=True),
+                    _release("v3.14.4")]
+        self.assertEqual(
+            app._pick_release(releases, "3.14.3", allow_prerelease=True)["version"],
+            "3.14.4")
+
+    def test_prerelease_is_off_by_default(self):
+        import inspect
+        default = inspect.signature(app._pick_release).parameters["allow_prerelease"].default
+        self.assertIs(default, False)
 
 
 # ================= التنزيل والتحقق من الهاش =================
@@ -660,6 +720,95 @@ class TestUpdateWorker(unittest.TestCase):
         app._app_releases = lambda **kw: []
         self.app._app_update_worker(force=True)
         self.assertGreater(self.app._app_update_checked_at, 0)
+
+
+class TestUpdateChannelSetting(unittest.TestCase):
+    """«قناة تجريبية» في قائمة الملف: الافتراضي مقفول، بيتحفظ، والـworker بيستخدمه."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="miniidm-chan-")
+        self.marker = os.path.join(self.tmp, "app-update.json")
+        self._old_marker = app._app_update_marker_path
+        app._app_update_marker_path = lambda: self.marker
+        self._old_releases = app._app_releases
+        self._old_sha = app._asset_sha256
+        self.app = _UpdApp()
+
+    def tearDown(self):
+        app._app_update_marker_path = self._old_marker
+        app._app_releases = self._old_releases
+        app._asset_sha256 = self._old_sha
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _releases(self):
+        nv = _next_version()
+        stable = _release("v" + nv, assets=[_setup_asset(nv)])
+        higher = _release("v9.0.0", prerelease=True,
+                          assets=[_setup_asset("9.0.0")])
+        app._app_releases = lambda **kw: [higher, stable]
+        app._asset_sha256 = lambda a, r=None, **kw: _sha(b"MZ")
+        return nv
+
+    def test_worker_offers_the_stable_release_by_default(self):
+        nv = self._releases()
+        with mock.patch.object(app.os, "name", "posix"):
+            self.app._app_update_worker(force=True)
+        self.assertEqual([o["version"] for o in self.app.offers], [nv])
+
+    def test_worker_offers_the_prerelease_when_the_channel_is_on(self):
+        self._releases()
+        self.app._prerelease_channel = True
+        with mock.patch.object(app.os, "name", "posix"):
+            self.app._app_update_worker(force=True)
+        self.assertEqual([o["version"] for o in self.app.offers], ["9.0.0"])
+
+    def test_toggle_sets_the_flag_and_saves_the_state(self):
+        a = object.__new__(app.DownloadManagerApp)
+        a._prerelease_var = types.SimpleNamespace(get=lambda: True)
+        saved = []
+        a._save_window_state = lambda: saved.append(True)
+        a._on_prerelease_channel_toggle()
+        self.assertTrue(a._prerelease_channel)
+        self.assertEqual(saved, [True])
+
+    def test_toggle_off(self):
+        a = object.__new__(app.DownloadManagerApp)
+        a._prerelease_channel = True
+        a._prerelease_var = types.SimpleNamespace(get=lambda: False)
+        a._save_window_state = lambda: None
+        a._on_prerelease_channel_toggle()
+        self.assertFalse(a._prerelease_channel)
+
+    def test_collect_state_has_the_channel_off_by_default(self):
+        a = object.__new__(app.DownloadManagerApp)
+        a.root = types.SimpleNamespace(geometry=lambda: "700x620+0+0",
+                                       state=lambda: "normal")
+        a.jobs = []
+        a._queue_lock = threading.Lock()
+        self.assertFalse(a._collect_state()["prerelease_channel"])
+
+    def test_collect_state_writes_the_channel(self):
+        a = object.__new__(app.DownloadManagerApp)
+        a.root = types.SimpleNamespace(geometry=lambda: "700x620+0+0",
+                                       state=lambda: "normal")
+        a.jobs = []
+        a._queue_lock = threading.Lock()
+        a._prerelease_channel = True
+        self.assertTrue(a._collect_state()["prerelease_channel"])
+
+    def test_saved_state_restores_the_channel(self):
+        a = object.__new__(app.DownloadManagerApp)
+        a._prerelease_channel = False
+        a._saved_state = {"prerelease_channel": True}
+        seen = []
+        a._prerelease_var = types.SimpleNamespace(set=seen.append)
+        a._skip_updates_var = types.SimpleNamespace(set=lambda v: None)
+        a._speed_var = types.SimpleNamespace(set=lambda v: None)
+        a._speed_limit = 0
+        a._parts_value = 8
+        a._apply_saved_state()
+        self.assertTrue(a._prerelease_channel)
+        self.assertEqual(seen, [True])
 
 
 class TestInstallerHelper(unittest.TestCase):

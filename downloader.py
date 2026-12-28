@@ -508,13 +508,19 @@ def _asset_sha256(asset, release=None, timeout=20, http=None):
     return _parse_checksums(str((release or {}).get("notes") or ""), name)
 
 
-def _pick_release(releases, current):
-    """أحدث إصدار منشور (بيتخطى المسودات) لو أحدث من الشغال.
+def _pick_release(releases, current, allow_prerelease=False):
+    """أحدث إصدار مناسب من قايمة GitHub (بيتخطى المسودات).
 
-    بيرجع {} لو مفيش أحدث، أو لو اللي على GitHub أقدم/مساوي (حماية downgrade).
-    الإصدارات المعلّمة «تجريبي» بتتحسب: المشروع بينشر إصداراته كلها كده، ولو
-    استنينا الـ«latest» الرسمي هنشوف إصدار قديم ونحاول ننزّل أقدم من الشغال."""
-    best, best_key = {}, None
+    سياسة القناة:
+      - فيه إصدارات مستقرة (مش معلّمة «prerelease») والقناة التجريبية مقفولة:
+        بنختار أعلى إصدار مستقر بس، حتى لو فيه prerelease أعلى منه.
+      - كل الإصدارات المعلّمة prerelease (المشروع بينشر إصداراته كلها كده):
+        بنرجع لأعلى prerelease، وإلا التحديث هيتعطّل خالص.
+      - allow_prerelease=True (المستخدم فعّل «قناة تجريبية»): الأعلى من
+        الاتنين، مستقر أو prerelease.
+
+    بيرجع {} لو مفيش أحدث، أو لو اللي على GitHub أقدم/مساوي (حماية downgrade)."""
+    stable, every = [], []
     for rel in (releases or []):
         if not isinstance(rel, dict) or rel.get("draft"):
             continue
@@ -522,18 +528,22 @@ def _pick_release(releases, current):
         version = tag.lstrip("vV").strip()
         if not re.search(r"\d", version):
             continue
-        key = _version_key(version)
-        if best_key is None or key > best_key:
-            best, best_key = rel, key
-    if not best:
+        every.append((version, rel))
+        if not rel.get("prerelease"):
+            stable.append((version, rel))
+    if not every:
         return {}
-    version = str(best.get("tag_name") or "").strip().lstrip("vV").strip()
+    # القناة التجريبية أو مفيش مستقر خالص → الكل مسموح؛ غير كده المستقر بس
+    pool = every if (allow_prerelease or not stable) else stable
+    version, best = max(pool, key=lambda item: _version_key(item[0]))
     if _compare_versions(version, current) <= 0:
         return {}
+    is_pre = bool(best.get("prerelease"))
     return {
         "version": version,
         "tag": str(best.get("tag_name") or ""),
-        "prerelease": bool(best.get("prerelease")),
+        "prerelease": is_pre,
+        "channel": "prerelease" if is_pre else "stable",
         "notes": str(best.get("body") or ""),
         "page": str(best.get("html_url") or APP_RELEASE_PAGE),
         "assets": best.get("assets") or [],
@@ -792,29 +802,28 @@ _AR_EN = {
     # --- النافذة الرئيسية ---
     "رابط التحميل (فيديو أو ملف مباشر)": "Download link (video or direct file)",
     "جلب الجودات": "Get qualities",
-    "📋 لصق": "📋 Paste",
+    "لصق": "Paste",
     "الجودة (للفيديو):": "Quality (for video):",
     "اختر الجودة بعد جلبها (أو اتركه للروابط المباشرة)":
         "Pick a quality after fetching it (or leave it for direct links)",
     "عدد الأجزاء:": "Parts:",
     "مسار الحفظ:": "Save folder:",
     "تغيير المسار": "Change folder",
-    "📂 فتح المجلد": "📂 Open folder",
+    "فتح المجلد": "Open folder",
     "حالة التحميل": "Download status",
     "جاهز للتحميل": "Ready to download",
-    "⬇ بدء التحميل": "⬇ Start download",
-    "⏸ إيقاف مؤقت": "⏸ Pause",
-    "▶ متابعة": "▶ Resume",
-    "🔄 إعادة المحاولة": "🔄 Retry",
-    "🗑 حذف": "🗑 Delete",
-    "🧹 مسح المكتمل": "🧹 Clear finished",
+    "بدء التحميل": "Start download",
+    "إيقاف مؤقت": "Pause",
+    "متابعة": "Resume",
+    "إعادة المحاولة": "Retry",
+    "حذف": "Delete",
+    "مسح المكتمل": "Clear finished",
     "قائمة التحميلات": "Download queue",
-    "🔽 تصغير القائمة": "🔽 Hide queue",
-    "🔼 تكبير القائمة": "🔼 Show queue",
+    "تصغير القائمة": "Hide queue",
+    "تكبير القائمة": "Show queue",
     "الرابط / الاسم": "Link / Name",
     "الحالة": "Status",
     "النسبة": "Percent",
-    "ℹ️ عن البرنامج": "ℹ️ About",
     "المطوّر: أيمن خليل — aymankhalel@hotmail.com":
         "Developer: Ayman Khalil - aymankhalel@hotmail.com",
 
@@ -824,8 +833,8 @@ _AR_EN = {
     "البريد الإلكتروني:\naymankhalel@hotmail.com\naymankhalel1@gmail.com\n\n":
         "Mini IDM - Download Manager\nVersion 1.0\n\nDeveloper: Ayman Khalil\n"
         "Email:\naymankhalel@hotmail.com\naymankhalel1@gmail.com\n\n",
-    "إضافة المتصفح: شغالة ✅ (افتح أي فيديو ودوس زرار التحميل)":
-        "Browser extension: running ✅ (open any video and click the download button)",
+    "إضافة المتصفح: شغالة (افتح أي فيديو ودوس زرار التحميل)":
+        "Browser extension: running (open any video and click the download button)",
     "إضافة المتصفح: مش شغالة (المنفذ مشغول)":
         "Browser extension: not running (the port is busy)",
 
@@ -847,7 +856,6 @@ _AR_EN = {
     "تم جلب الجودات للفيديو: {title}...": "Fetched the qualities for: {title}...",
     "فشل في جلب الجودات": "Could not fetch the qualities",
     "تمت الإضافة إلى الطابور": "Added to the queue",
-    "تمت الإضافة إلى الطابور ✅": "Added to the queue ✅",
     "تمت الإضافة إلى الطابور: {label}": "Added to the queue: {label}",
     "تم حذف التحميل من القايمة": "Download removed from the queue",
     "تم مسح {n} من التحميلات المكتملة": "Cleared {n} finished downloads",
@@ -861,7 +869,7 @@ _AR_EN = {
     "بلا حد للسرعة": "No speed limit",
     "أقصى سرعة: {mb} ميجا/ث": "Max speed: {mb} MB/s",
     "عدد أجزاء التحميل: {n}": "Download parts: {n}",
-    "وصل رابط من المتصفح 🌐": "Got a link from the browser 🌐",
+    "وصل رابط من المتصفح": "Got a link from the browser",
     "وصل رابط من المتصفح — دوس بدء التحميل":
         "Got a link from the browser - click Start download",
     "تعذر جلب الجودات — جاري التحميل بأفضل جودة":
@@ -871,12 +879,12 @@ _AR_EN = {
     "في الانتظار": "Waiting",
     "في الانتظار (من آخر مرة)": "Waiting (restored from last session)",
     "جاري التحميل...": "Downloading...",
-    "اكتمل ✅": "Finished ✅",
+    "اكتمل": "Finished",
     "اكتمل: {title}": "Finished: {title}",
-    "متوقف مؤقتاً ⏸": "Paused ⏸",
+    "متوقف مؤقتاً": "Paused",
     "تم الإيقاف المؤقت": "Paused",
     "إعادة محاولة ({n}/{total})...": "Retrying ({n}/{total})...",
-    "فشل ❌: {err}": "Failed ❌: {err}",
+    "فشل: {err}": "Failed: {err}",
     "فشل التحميل": "Download failed",
     "تلقائي (أفضل جودة)": "Auto (best quality)",
 
@@ -927,7 +935,7 @@ _AR_EN = {
     "اختر جودة التحميل:": "Choose the download quality:",
     "الفيديو: {title}": "Video: {title}",
     "الجودة (مع الحجم التقريبي):": "Quality (with the approximate size):",
-    "⬇ تحميل": "⬇ Download",
+    "تحميل": "Download",
     "إلغاء": "Cancel",
 
     # --- رسائل التحقق من الرابط ---
@@ -981,7 +989,7 @@ _AR_EN = {
     "جاري تنزيل ffmpeg... 0%": "Downloading ffmpeg... 0%",
     "جاري تنزيل ffmpeg... {pct}%": "Downloading ffmpeg... {pct}%",
     "جاري فك الضغط...": "Extracting...",
-    "ffmpeg اتنزّل — الدمج شغال دلوقتي ✅": "ffmpeg downloaded - merging works now ✅",
+    "ffmpeg اتنزّل — الدمج شغال دلوقتي": "ffmpeg downloaded - merging works now",
     "ffmpeg اتنزّل تمام. جرّب التحميل تاني.": "ffmpeg downloaded. Try the download again.",
     "فشل تنزيل ffmpeg": "ffmpeg download failed",
     "تعذر تنزيل ffmpeg.\nاتأكد من الإنترنت وجرّب تاني من قائمة الملف > تنزيل ffmpeg.":
@@ -1064,6 +1072,7 @@ _AR_EN = {
     # --- تحديث البرنامج نفسه ---
     "فحص التحديثات": "Check for updates",
     "لا تسأل عن التحديثات": "Do not ask about updates",
+    "قناة تجريبية": "Prerelease channel",
     "تعذر تحديث البرنامج": "Could not update the app",
     "تعذر تحديث البرنامج: {why}": "Could not update the app: {why}",
     "تعذر الاتصال بسيرفر التحديث — اتأكد من الإنترنت":
@@ -1698,6 +1707,7 @@ class DownloadManagerApp:
         # تحديث البرنامج نفسه: وقت آخر فحص، وإعداد «لا تسأل»، وقفل يمنع فحصين مع بعض
         self._app_update_checked_at = 0.0
         self._skip_updates = False
+        self._prerelease_channel = False
         self._app_update_busy = False
 
         # طابور التحميلات: قائمة مهام + عامل خلفي بينزّلها واحدة ورا التانية
@@ -1792,6 +1802,11 @@ class DownloadManagerApp:
         filemenu.add_checkbutton(label=_t("لا تسأل عن التحديثات"),
                                  variable=self._skip_updates_var,
                                  command=self._on_skip_updates_toggle)
+        self._prerelease_var = tk.BooleanVar(
+            value=bool(getattr(self, "_prerelease_channel", False)))
+        filemenu.add_checkbutton(label=_t("قناة تجريبية"),
+                                 variable=self._prerelease_var,
+                                 command=self._on_prerelease_channel_toggle)
         filemenu.add_separator()
         filemenu.add_command(label=_t("خروج نهائي"), command=self._quit_app)
         menubar.add_cascade(label=_t("الملف"), menu=filemenu)
@@ -1816,7 +1831,7 @@ class DownloadManagerApp:
         self.fetch_btn.pack(side="right")
 
         # زر لصق: بديل مضمون لـ Ctrl+V في أي لغة كيبورد
-        self.paste_btn = ttk.Button(url_frame, text=_t("📋 لصق"), command=self.paste_url)
+        self.paste_btn = ttk.Button(url_frame, text=_t("لصق"), command=self.paste_url)
         self.paste_btn.pack(side="right", padx=(0, 5))
 
         # إطار اختيار الجودة (لليوتيوب)
@@ -1847,7 +1862,7 @@ class DownloadManagerApp:
         self.path_label.pack(side="left", padx=(0, 10), fill="x", expand=True)
 
         ttk.Button(path_frame, text=_t("تغيير المسار"), command=self.choose_directory).pack(side="right")
-        ttk.Button(path_frame, text=_t("📂 فتح المجلد"), command=self.open_save_folder).pack(side="right", padx=(0, 5))
+        ttk.Button(path_frame, text=_t("فتح المجلد"), command=self.open_save_folder).pack(side="right", padx=(0, 5))
 
         # شريط التقدم والحالة
         progress_frame = ttk.LabelFrame(self.root, text=_t("حالة التحميل"), padding=10)
@@ -1864,18 +1879,18 @@ class DownloadManagerApp:
         queue_btn_frame = ttk.Frame(self.root, padding=(15, 5))
         queue_btn_frame.pack(fill="x")
 
-        self.download_btn = ttk.Button(queue_btn_frame, text=_t("⬇ بدء التحميل"),
+        self.download_btn = ttk.Button(queue_btn_frame, text=_t("بدء التحميل"),
                                        command=self.start_download)
         self.download_btn.pack(side="left", padx=(0, 5))
-        ttk.Button(queue_btn_frame, text=_t("⏸ إيقاف مؤقت"),
+        ttk.Button(queue_btn_frame, text=_t("إيقاف مؤقت"),
                    command=self.pause_selected).pack(side="left", padx=(0, 5))
-        ttk.Button(queue_btn_frame, text=_t("▶ متابعة"),
+        ttk.Button(queue_btn_frame, text=_t("متابعة"),
                    command=self.resume_selected).pack(side="left", padx=(0, 5))
-        ttk.Button(queue_btn_frame, text=_t("🔄 إعادة المحاولة"),
+        ttk.Button(queue_btn_frame, text=_t("إعادة المحاولة"),
                    command=self.retry_selected).pack(side="left", padx=(0, 5))
-        ttk.Button(queue_btn_frame, text=_t("🗑 حذف"),
+        ttk.Button(queue_btn_frame, text=_t("حذف"),
                    command=self.delete_selected).pack(side="left", padx=(0, 5))
-        ttk.Button(queue_btn_frame, text=_t("🧹 مسح المكتمل"),
+        ttk.Button(queue_btn_frame, text=_t("مسح المكتمل"),
                    command=self.clear_finished).pack(side="left")
 
         # قائمة التحميلات
@@ -1885,7 +1900,7 @@ class DownloadManagerApp:
         # زر تصغير/تكبير القائمة
         self.queue_toggle_btn = ttk.Button(
             queue_frame,
-            text=_t("🔽 تصغير القائمة") if self.queue_visible else _t("🔼 تكبير القائمة"),
+            text=_t("تصغير القائمة") if self.queue_visible else _t("تكبير القائمة"),
             command=self.toggle_queue)
         self.queue_toggle_btn.pack(anchor="w")
 
@@ -1900,7 +1915,7 @@ class DownloadManagerApp:
         self.queue_tree.pack(fill="both", expand=True)
 
         # زر "عن البرنامج" + سطر المطوّر — زي بطاقة About في تطبيق العربية
-        ttk.Button(self.root, text=_t("ℹ️ عن البرنامج"), command=self.show_about).pack(pady=(0, 2))
+        ttk.Button(self.root, text=_t("عن البرنامج"), command=self.show_about).pack(pady=(0, 2))
         ttk.Label(self.root, text=_t("المطوّر: أيمن خليل — aymankhalel@hotmail.com")).pack(pady=(0, 10))
 
     def _language_label(self):
@@ -1977,7 +1992,7 @@ class DownloadManagerApp:
     def show_about(self):
         """نافذة تعريف بالبرنامج والمطوّر."""
         if self._extension_listener_on:
-            ext = _t("إضافة المتصفح: شغالة ✅ (افتح أي فيديو ودوس زرار التحميل)")
+            ext = _t("إضافة المتصفح: شغالة (افتح أي فيديو ودوس زرار التحميل)")
         else:
             ext = _t("إضافة المتصفح: مش شغالة (المنفذ مشغول)")
         messagebox.showinfo(
@@ -2762,8 +2777,8 @@ class DownloadManagerApp:
         hdrs = self._remember_headers(url, referer, ua)
         if self._looks_like_direct_file(url):
             self._new_job(url, headers=hdrs)
-            self.update_status(_t("وصل رابط من المتصفح 🌐"))
-            return True, _t("تمت الإضافة إلى الطابور ✅", raw=True)
+            self.update_status(_t("وصل رابط من المتصفح"))
+            return True, _t("تمت الإضافة إلى الطابور", raw=True)
         # فيديو: الرابط بس يروح للبرنامج، ونافذته تتجاب لقدام
         return self._extension_open_url(url)
 
@@ -2962,9 +2977,9 @@ class DownloadManagerApp:
             if status == "waiting":
                 self._set_job_status(job, "في الانتظار (من آخر مرة)")
             elif status == "paused":
-                self._set_job_status(job, "متوقف مؤقتاً ⏸")
+                self._set_job_status(job, "متوقف مؤقتاً")
             else:
-                self._set_job_status(job, "فشل ❌: {err}", err=job["error"][:60])
+                self._set_job_status(job, "فشل: {err}", err=job["error"][:60])
             if not job["format_code"]:
                 job["format_code"] = ("bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/"
                                       "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best")
@@ -3019,13 +3034,13 @@ class DownloadManagerApp:
                 return
             job["status"] = "done"
             job["progress"] = 100.0
-            self._set_job_status(job, "اكتمل ✅")
+            self._set_job_status(job, "اكتمل")
             self.update_status(_t("اكتمل: {title}", title=job["title"]), 100)
         except _Paused:
             if job["removed"]:
                 return
             job["status"] = "paused"
-            self._set_job_status(job, "متوقف مؤقتاً ⏸")
+            self._set_job_status(job, "متوقف مؤقتاً")
             self.update_status(_t("تم الإيقاف المؤقت"), job["progress"])
         except Exception as e:
             if job["removed"]:
@@ -3041,7 +3056,7 @@ class DownloadManagerApp:
                     job["status"] = "waiting"
             else:
                 job["status"] = "failed"
-                self._set_job_status(job, "فشل ❌: {err}", err=str(e)[:60])
+                self._set_job_status(job, "فشل: {err}", err=str(e)[:60])
                 self.update_status(_t("فشل التحميل"), job["progress"])
         finally:
             if self._active_job is job:
@@ -3105,13 +3120,13 @@ class DownloadManagerApp:
         لو النافذة مكسّمة (maximized) مابنغيّرش حجمها عشان نحافظ على حالتها."""
         if self.queue_visible:
             self.queue_tree.pack_forget()
-            self.queue_toggle_btn.config(text=_t("🔼 تكبير القائمة"))
+            self.queue_toggle_btn.config(text=_t("تكبير القائمة"))
             self.queue_visible = False
             if self.root.state() != "zoomed":
                 self.root.geometry("700x380")
         else:
             self.queue_tree.pack(fill="both", expand=True)
-            self.queue_toggle_btn.config(text=_t("🔽 تصغير القائمة"))
+            self.queue_toggle_btn.config(text=_t("تصغير القائمة"))
             self.queue_visible = True
             if self.root.state() != "zoomed":
                 self.root.geometry("700x620")
@@ -3235,7 +3250,7 @@ class DownloadManagerApp:
                     os.remove(tmp_zip)
                 except Exception:
                     pass
-                self.update_status(_t("ffmpeg اتنزّل — الدمج شغال دلوقتي ✅"), 100)
+                self.update_status(_t("ffmpeg اتنزّل — الدمج شغال دلوقتي"), 100)
                 self.root.after(0, lambda: messagebox.showinfo(
                     "Mini IDM", _t("ffmpeg اتنزّل تمام. جرّب التحميل تاني.")))
                 return
@@ -3411,7 +3426,9 @@ class DownloadManagerApp:
             releases = _app_releases()
             if not releases:
                 return      # الشبكة مش متاحة — ما بنقولش للمستخدم حاجة غلط
-            release = _pick_release(releases, APP_VERSION)
+            release = _pick_release(
+                releases, APP_VERSION,
+                allow_prerelease=bool(getattr(self, "_prerelease_channel", False)))
             if not release:
                 if force:
                     self._app_update_status(_t("أنت على أحدث إصدار ({version})",
@@ -3543,6 +3560,17 @@ class DownloadManagerApp:
         except Exception:
             pass
 
+    def _on_prerelease_channel_toggle(self):
+        """«قناة تجريبية»: يستقبل prerelease حتى لو فيه إصدار مستقر. الافتراضي مقفول."""
+        try:
+            self._prerelease_channel = bool(self._prerelease_var.get())
+        except Exception:
+            self._prerelease_channel = False
+        try:
+            self._save_window_state()
+        except Exception:
+            pass
+
     def _log_error(self, text):
         """يحفظ آخر خطأ في ملف في البيت، عشان يتبعت بسهولة لو حصلت مشكلة."""
         try:
@@ -3583,6 +3611,7 @@ class DownloadManagerApp:
             "ytdlp_checked_at": getattr(self, "_ytdlp_checked_at", 0),
             "app_update_checked_at": getattr(self, "_app_update_checked_at", 0),
             "skip_updates": bool(getattr(self, "_skip_updates", False)),
+            "prerelease_channel": bool(getattr(self, "_prerelease_channel", False)),
             "queue": self._queue_snapshot(),
         })
         return state
@@ -3619,6 +3648,12 @@ class DownloadManagerApp:
                 self._skip_updates_var.set(self._skip_updates)
         except Exception:
             pass
+        self._prerelease_channel = bool(saved.get("prerelease_channel"))
+        try:
+            if getattr(self, "_prerelease_var", None) is not None:
+                self._prerelease_var.set(self._prerelease_channel)
+        except Exception:
+            pass
         if saved.get("api_token"):
             # توكن الربط مع الإضافة (اتحفظ أول مرة من أول طلب جا من الإضافة)
             self._api_token = str(saved["api_token"]).strip() or None
@@ -3637,7 +3672,7 @@ class DownloadManagerApp:
                 pass
         if saved.get("queue_visible") is False:
             self.queue_tree.pack_forget()
-            self.queue_toggle_btn.config(text=_t("🔼 تكبير القائمة"))
+            self.queue_toggle_btn.config(text=_t("تكبير القائمة"))
             self.queue_visible = False
         if saved.get("zoomed"):
             try:
@@ -3755,7 +3790,7 @@ class DownloadManagerApp:
             self.update_status(_t("جاري إيقاف التحميل..."), None)
         elif job["status"] == "waiting":
             job["status"] = "paused"
-            self._set_job_status(job, "متوقف مؤقتاً ⏸")
+            self._set_job_status(job, "متوقف مؤقتاً")
             self._refresh_queue_ui()
         else:
             self.update_status(_t("التحميل ده مش شغال دلوقتي"), None)
@@ -4019,7 +4054,7 @@ class DownloadManagerApp:
 
         btns = ttk.Frame(win)
         btns.pack(pady=12)
-        ttk.Button(btns, text=_t("⬇ تحميل"), command=_confirm).pack(side="left", padx=5)
+        ttk.Button(btns, text=_t("تحميل"), command=_confirm).pack(side="left", padx=5)
         ttk.Button(btns, text=_t("إلغاء"), command=_close).pack(side="left", padx=5)
         win.protocol("WM_DELETE_WINDOW", _close)
         win.transient(self.root)
@@ -4545,7 +4580,7 @@ class DownloadManagerApp:
         except OSError:
             pass
         job["progress"] = 100.0
-        self._set_job_status(job, "اكتمل ✅")
+        self._set_job_status(job, "اكتمل")
 
     def _resolve_from_html(self, url, hdrs=None):
         """لو اللينك صفحة ويب، بندور جواها على لينك الملف الحقيقي ونرجّعه."""

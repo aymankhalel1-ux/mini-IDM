@@ -9,9 +9,10 @@ async function apiFetch(path) {
   return fetch(API + path, { headers: { "X-MiniIDM-Token": token } });
 }
 
-function setStatus(text, color) {
+// اللون بقى كلاس (ok/bad/warn) بدل لون ثابت، عشان الوضع الغامق يقدر يغيّره
+function setStatus(text, tone) {
   statusEl.textContent = text;
-  statusEl.style.color = color;
+  statusEl.className = tone || "";
 }
 
 async function refresh() {
@@ -23,23 +24,23 @@ async function refresh() {
   } catch (e) { alive = false; }
 
   if (!alive) {
-    setStatus("البرنامج مش شغال — افتح Mini IDM الأول", "#c0392b");
+    setStatus("البرنامج مش شغال — افتح Mini IDM الأول", "bad");
     return;
   }
   try {
     const res = await apiFetch("/check");
     if (res.ok) {
-      setStatus("متصل بالبرنامج ✅", "#188038");
+      setStatus("متصل بالبرنامج ✅", "ok");
       try { await chrome.action.setBadgeText({ text: "" }); } catch (e) {}
     } else if (res.status === 401) {
       // توكن مش مطابق: البرنامج شغال بس مربوط بحاجة تانية
       setStatus("الربط محتاج إعادة ضبط — من البرنامج: الملف ← إعادة ضبط الربط",
-                "#e37400");
+                "warn");
     } else {
-      setStatus("البرنامج شغال بس مش قادر أوصل له — جرّب تقفله وتفتحه تاني", "#e37400");
+      setStatus("البرنامج شغال بس مش قادر أوصل له — جرّب تقفله وتفتحه تاني", "warn");
     }
   } catch (e) {
-    setStatus("البرنامج شغال بس مش قادر أتأكد من الربط", "#e37400");
+    setStatus("البرنامج شغال بس مش قادر أتأكد من الربط", "warn");
   }
 }
 

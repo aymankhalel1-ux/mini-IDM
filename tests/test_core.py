@@ -634,8 +634,8 @@ class TestLanguageSwitch(unittest.TestCase):
             self.assertEqual(a._job_status_text(a.jobs[0]), "في الانتظار")
             app._LANG = "en"
             self.assertEqual(a._job_status_text(a.jobs[0]), "Waiting")
-            a._set_job_status(a.jobs[0], "فشل ❌: {err}", err="timeout")
-            self.assertEqual(a._job_status_text(a.jobs[0]), "Failed ❌: timeout")
+            a._set_job_status(a.jobs[0], "فشل: {err}", err="timeout")
+            self.assertEqual(a._job_status_text(a.jobs[0]), "Failed: timeout")
             # نص تقدم جاهز بأرقام بيلغي القالب الثابت
             a._set_job_progress(a.jobs[0], "Downloading 5%", 5)
             self.assertEqual(a._job_status_text(a.jobs[0]), "Downloading 5%")

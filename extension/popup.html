@@ -6,12 +6,28 @@
   body { width: 280px; margin: 0; padding: 14px; font-family: sans-serif; direction: rtl; }
   h1 { font-size: 16px; margin: 0 0 8px; }
   #status { font-size: 13px; margin: 0 0 10px; }
+  #status.ok { color: #188038; }
+  #status.bad { color: #c0392b; }
+  #status.warn { color: #e37400; }
   #dl { width: 100%; padding: 10px; font-size: 14px; cursor: pointer;
         background: #1a73e8; color: #fff; border: 0; border-radius: 6px; }
   #inject { width: 100%; padding: 8px; font-size: 13px; cursor: pointer; margin-top: 8px;
             background: #f1f3f4; color: #202124; border: 1px solid #dadce0; border-radius: 6px; }
   #result { font-size: 13px; min-height: 18px; margin: 10px 0 0; }
   .note { font-size: 11px; color: #555; margin: 10px 0 0; line-height: 1.6; }
+
+  /* كروم الغامق: نفس العناصر بألوان مقروءة. الوضع العادي زي ما هو. */
+  @media (prefers-color-scheme: dark) {
+    body { background: #202124; color: #e8eaed; }
+    #status { color: #e8eaed; }
+    #status.ok { color: #81c995; }
+    #status.bad { color: #f28b82; }
+    #status.warn { color: #fdd663; }
+    #dl { background: #8ab4f8; color: #202124; }
+    #inject { background: #303134; color: #e8eaed; border-color: #5f6368; }
+    #result { color: #e8eaed; }
+    .note { color: #9aa0a6; }
+  }
 </style>
 </head>
 <body>
